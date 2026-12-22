@@ -1,0 +1,86 @@
+version: 1
+on_unknown_column: fail_table
+tables:
+  time_zone:
+    mode: full
+    key: [zone_id]
+    columns:
+      zone_id: {class: reference, action: keep}
+      iana_name: {class: reference, action: keep}
+      windows_name: {class: reference, action: keep}
+  symptom_definition:
+    mode: full
+    key: [symptom_id]
+    columns:
+      symptom_id: {class: reference, action: keep}
+      symptom_code: {class: reference, action: keep}
+      symptom_name: {class: reference, action: keep}
+      category_no: {class: reference, action: keep}
+      is_severe: {class: reference, action: keep}
+      row_ver: {class: technical, action: technical}
+  provider:
+    mode: full
+    key: [provider_id]
+    columns:
+      provider_id: {class: operational, action: keep}
+      provider_name: {class: staff_pii, action: drop}
+      row_ver: {class: technical, action: technical}
+  patient:
+    mode: change_tracking
+    key: [patient_id]
+    columns:
+      patient_id: {class: linkable, action: patient_key}
+      ehr_id: {class: linkable, action: tokenise, rules: {required: true, regex: '^EHR\d{7}$', unique: true}}
+      first_name: {class: direct_pii, action: encrypt}
+      last_name: {class: direct_pii, action: encrypt}
+      phone: {class: direct_pii, action: encrypt}
+      email: {class: direct_pii, action: encrypt}
+      street_address: {class: direct_pii, action: encrypt}
+      zone_id: {class: operational, action: keep}
+      last_modified_utc: {class: technical, action: technical}
+      row_ver: {class: technical, action: technical}
+  patient_provider_assignment:
+    mode: change_tracking
+    key: [assignment_id]
+    columns:
+      assignment_id: {class: linkable, action: keep}
+      patient_id: {class: linkable, action: patient_key}
+      provider_id: {class: operational, action: keep}
+      start_utc: {class: operational, action: keep}
+      end_utc: {class: operational, action: keep}
+      row_ver: {class: technical, action: technical}
+  wearable_device:
+    mode: change_tracking
+    key: [device_id]
+    columns:
+      device_id: {class: linkable, action: keep}
+      device_status: {class: operational, action: keep}
+      row_ver: {class: technical, action: technical}
+  device_assignment:
+    mode: change_tracking
+    key: [assignment_id]
+    columns:
+      assignment_id: {class: linkable, action: keep}
+      patient_id: {class: linkable, action: patient_key}
+      device_id: {class: linkable, action: keep}
+      start_utc: {class: operational, action: keep}
+      end_utc: {class: operational, action: keep}
+      row_ver: {class: technical, action: technical}
+  symptom_observation:
+    mode: change_tracking
+    key: [observation_id]
+    columns:
+      observation_id: {class: linkable, action: keep}
+      patient_id: {class: linkable, action: patient_key}
+      symptom_id: {class: clinical, action: keep}
+      severity: {class: clinical, action: keep, rules: {required: true, min: 1, max: 10}}
+      event_time_utc: {class: clinical, action: keep}
+      event_time_local: {class: clinical, action: keep}
+      iana_time_zone: {class: clinical, action: keep, rules: {required: true}}
+      reported_by: {class: clinical, action: keep}
+      patient_note: {class: free_text, action: encrypt}
+      status: {class: clinical, action: keep}
+      version_no: {class: clinical, action: keep}
+      supersedes_observation_id: {class: linkable, action: keep}
+      last_modified_utc: {class: technical, action: technical}
+      row_ver: {class: technical, action: technical}

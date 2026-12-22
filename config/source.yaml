@@ -1,0 +1,15 @@
+source_id: provider01
+organisation_id: ORG-A
+connector: sqlserver
+connection:
+  server: localhost
+  database: RPM_Provider_Synthetic
+  driver: ODBC Driver 18 for SQL Server
+  authentication: windows        # local development only
+  encrypt: mandatory
+  validate_certificate: false    # localhost self-signed certificate only
+extraction:
+  batch_rows: 100000
+  max_parallel: 4
+  window: "22:00-04:00"
+staging_path: ./staging
