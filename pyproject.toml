@@ -16,3 +16,6 @@ agent = "agent.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["agent*"]
+
+[tool.pytest.ini_options]
+markers = ["integration: needs a local SQL Server test database (tests/sql/setup_test_db.sql)"]

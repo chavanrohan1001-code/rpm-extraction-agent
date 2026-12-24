@@ -4,6 +4,6 @@ __pycache__/
 .env
 *.pem
 *.key
-staging/
-state/
+/staging/
+/state/
 *.parquet

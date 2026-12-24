@@ -2,8 +2,9 @@ source_id: provider01
 organisation_id: ORG-A
 connector: sqlserver
 connection:
-  server: localhost
+  server: localhost\SQLEXPRESS
   database: RPM_Provider_Synthetic
+  schema: dbo
   driver: ODBC Driver 18 for SQL Server
   authentication: windows        # local development only
   encrypt: mandatory
