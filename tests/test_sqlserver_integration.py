@@ -11,6 +11,8 @@ import pytest
 from agent.connectors.sqlserver import SqlServerConnector, SqlServerSettings, open_connection
 from agent.core.errors import ConnectorError
 from agent.core.interfaces import Change, Column, TableSchema
+from agent.core.schedule import run_extraction
+from tests import fakes
 
 SERVER = os.environ.get("RPM_TEST_SQLSERVER")
 pytestmark = [
@@ -22,6 +24,7 @@ TABLES = {
     "reading": ["site", "reading_no", "note"],
     "untracked": ["id"],
 }
+DEVICES = ["a-b", "ab", "a-c", "ac", "a", "a-", "aa", "a_b", "co-op", "coop", "con", "a'b"]
 
 
 def connect_as_reader(settings):
@@ -55,10 +58,28 @@ def connector(settings, admin):
 
 def read_all(connector, table, key, limit):
     rows, after = [], None
-    while page := connector.full_read(table, after, limit):
-        rows += page
-        after = {k: page[-1][k] for k in key}
+    with connector.snapshot(60) as snapshot:
+        while page := snapshot.rows(table, after, limit):
+            rows += page
+            after = {k: page[-1][k] for k in key}
     return rows
+
+
+def position_of(connector, table):
+    with connector.snapshot(60) as snapshot:
+        return snapshot.tracking(table).position
+
+
+def changes_since(connector, table, position, limit=100):
+    """Every page in its own snapshot, as the pipeline reads them."""
+    changes, after = [], None
+    while True:
+        with connector.snapshot(60) as snapshot:
+            page = snapshot.changes(table, position, after, limit)
+        changes += page
+        if len(page) < limit:
+            return changes
+        after = page[-1].key
 
 
 def test_describe_schema(connector):
@@ -82,7 +103,7 @@ def test_describe_schema_includes_unconfigured_but_not_system_tables(settings, a
 
 def test_text_key_pages_without_gaps_or_repeats(admin, connector):
     # Hyphens sort differently as varchar and nvarchar in this collation.
-    ids = ["a-b", "ab", "a-c", "ac", "a", "a-", "aa", "a_b", "co-op", "coop", "con", "a'b"]
+    ids = DEVICES
     for device_id in ids:
         admin.execute("INSERT dbo.device (device_id, device_status) VALUES (?, 'ok')", device_id)
     for limit in (1, 2, 5, 100):
@@ -100,45 +121,113 @@ def test_composite_key_pages_in_order(admin, connector):
 
 def test_insert_update_and_delete(admin, connector):
     admin.execute("INSERT dbo.reading (site, reading_no, note) VALUES ('A',1,'x'), ('A',2,'x')")
-    position = connector.current_position()
-    assert list(connector.changes_since("reading", position)) == []
+    position = position_of(connector, "reading")
+    assert changes_since(connector, "reading", position) == []
     admin.execute("INSERT dbo.reading (site, reading_no, note) VALUES ('B', 1, 'new')")
     admin.execute("UPDATE dbo.reading SET note = 'changed' WHERE site = 'A' AND reading_no = 1")
     admin.execute("DELETE dbo.reading WHERE site = 'A' AND reading_no = 2")
-    changes = sorted(connector.changes_since("reading", position), key=lambda c: c.operation)
-    assert changes == [
-        Change("D", {"site": "A", "reading_no": 2}, None),
-        Change("I", {"site": "B", "reading_no": 1},
-               {"site": "B", "reading_no": 1, "note": "new"}),
-        Change("U", {"site": "A", "reading_no": 1},
+    start = connector.version_of(position)
+    assert changes_since(connector, "reading", position) == [
+        Change("U", start + 2, {"site": "A", "reading_no": 1},
                {"site": "A", "reading_no": 1, "note": "changed"}),
+        Change("D", start + 3, {"site": "A", "reading_no": 2}, None),
+        Change("I", start + 1, {"site": "B", "reading_no": 1},
+               {"site": "B", "reading_no": 1, "note": "new"}),
     ]
 
 
-def test_other_calls_work_while_changes_are_read(admin, connector):
-    position = connector.current_position()
-    admin.execute("INSERT dbo.untracked SELECT TOP (10) ROW_NUMBER() OVER (ORDER BY object_id)"
-                  " FROM sys.all_objects")
-    admin.execute("INSERT dbo.reading (site, reading_no) SELECT 'A', id FROM dbo.untracked")
-    changes = connector.changes_since("reading", position)
-    next(changes)
-    assert len(connector.full_read("untracked", None, 100)) == 10
-    assert len(list(changes)) == 9
+def test_changes_with_text_keys_page_without_gaps_or_repeats(admin, connector):
+    for device_id in DEVICES:
+        admin.execute("INSERT dbo.device (device_id, device_status) VALUES (?, 'ok')", device_id)
+    position = position_of(connector, "device")
+    admin.execute("UPDATE dbo.device SET device_status = 'new' WHERE device_id <> 'ab'")
+    admin.execute("DELETE dbo.device WHERE device_id IN ('a-', 'coop')")
+    for limit in (1, 2, 5, 100):
+        seen = [c.key["device_id"] for c in changes_since(connector, "device", position, limit)]
+        assert sorted(seen) == sorted(set(DEVICES) - {"ab"})
+
+
+def test_snapshot_does_not_see_later_changes(admin, connector):
+    admin.execute("INSERT dbo.reading (site, reading_no, note) VALUES ('A',1,'x'), ('A',2,'x')")
+    with connector.snapshot(60) as snapshot:
+        before = snapshot.tracking("reading")
+        assert snapshot.row("reading", {"site": "A", "reading_no": 1})["note"] == "x"
+        admin.execute("UPDATE dbo.reading SET note = 'later' WHERE reading_no = 1")
+        admin.execute("DELETE dbo.reading WHERE reading_no = 2")
+        assert [row["note"] for row in snapshot.rows("reading", None, 10)] == ["x", "x"]
+        assert snapshot.changes("reading", before.position, None, 10) == []
+        assert snapshot.tracking("reading").version == before.version
+    # The next unit, with the same position, sees both.
+    assert [c.operation for c in changes_since(connector, "reading", before.position)] == [
+        "U", "D"]
+
+
+def test_pipeline_extracts_from_sql_server(settings, admin):
+    columns = {"site": "string(10)", "reading_no": "integer", "note": "unicode_string(50)",
+               "isDeleted": "boolean"}
+    table = {"mode": "change_tracking", "key": ["site", "reading_no"], "depends_on": [],
+             "columns": {name: {"type": kind, "nullable": name == "note", "class": "operational",
+                                "action": "keep"} for name, kind in columns.items()}}
+    config = fakes.make_config(tables={"reading": table})
+    clock, state, output = fakes.Clock(), fakes.State(), fakes.Output()
+    output.commit = lambda unit: committed.extend(output.staged.pop(unit.unit_id))
+
+    def run():
+        committed.clear()
+        report = run_extraction(
+            config, lambda: SqlServerConnector(settings, {"reading": columns}, connect_as_reader),
+            output, state, fakes.Tokens(), clock.now)
+        assert report.exit_code == 0
+        return [(r.source_operation, r.record_key["reading_no"], r.is_deleted) for r in committed]
+
+    committed = []
+    for number in range(1, 6):
+        admin.execute("INSERT dbo.reading (site, reading_no) VALUES ('A', ?)", number)
+    assert run() == [(None, n, False) for n in range(1, 6)]
+    assert run() == []
+    admin.execute("UPDATE dbo.reading SET isDeleted = 1 WHERE reading_no = 2")
+    admin.execute("DELETE dbo.reading WHERE reading_no = 3")
+    admin.execute("INSERT dbo.reading (site, reading_no) VALUES ('A', 6)")
+    assert run() == [("UPDATE", 2, True), ("DELETE", 3, None), ("INSERT", 6, False)]
 
 
 def test_expired_position(admin, connector):
-    position = connector.current_position()
+    position = position_of(connector, "reading")
     admin.execute("INSERT dbo.reading (site, reading_no) VALUES ('A', 1)")
-    assert connector.position_is_valid("reading", position)
+    assert len(changes_since(connector, "reading", position)) == 1
     admin.execute("TRUNCATE TABLE dbo.reading")      # discards the table's change history
-    assert not connector.position_is_valid("reading", position)
     with pytest.raises(ConnectorError, match="POSITION_EXPIRED"):
-        list(connector.changes_since("reading", position))
+        changes_since(connector, "reading", position)
 
 
 def test_change_tracking_off(connector):
     with pytest.raises(ConnectorError, match="CT_NOT_ENABLED table=untracked"):
-        connector.position_is_valid("untracked", connector.current_position())
+        position_of(connector, "untracked")
+
+
+def test_table_changed_during_a_snapshot(admin, connector):
+    try:
+        with pytest.raises(ConnectorError) as caught:
+            with connector.snapshot(60) as snapshot:
+                snapshot.rows("device", None, 1)
+                admin.execute("ALTER TABLE dbo.reading ADD extra int NULL")
+                snapshot.rows("reading", None, 1)
+        assert caught.value.code == "SNAPSHOT_CONFLICT"
+        assert read_all(connector, "reading", ["site", "reading_no"], 1) == []
+    finally:
+        admin.execute("ALTER TABLE dbo.reading DROP COLUMN IF EXISTS extra")
+
+
+def test_snapshot_isolation_off(admin, connector):
+    connector.describe_schema()
+    admin.execute("ALTER DATABASE RPM_Connector_Test SET ALLOW_SNAPSHOT_ISOLATION OFF")
+    try:
+        with pytest.raises(ConnectorError) as caught:
+            position_of(connector, "reading")
+        assert caught.value.code == "SNAPSHOT_TRANSACTION_FAILED"
+        assert not caught.value.retryable
+    finally:
+        admin.execute("ALTER DATABASE RPM_Connector_Test SET ALLOW_SNAPSHOT_ISOLATION ON")
 
 
 def test_refuses_to_run_as_administrator(settings, admin):

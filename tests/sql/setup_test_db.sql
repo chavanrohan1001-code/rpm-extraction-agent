@@ -1,5 +1,5 @@
 -- Creates the synthetic database and restricted login used by the integration tests.
--- Run once, as an administrator, on a local development server only:
+-- Run as an administrator, on a local development server only. Run it again after it changes:
 --   sqlcmd -S localhost\SQLEXPRESS -E -C -b -i tests\sql\setup_test_db.sql
 -- To remove everything:
 --   DROP DATABASE RPM_Connector_Test; DROP LOGIN rpm_connector_test_reader;
@@ -11,6 +11,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.change_tracking_databases
                WHERE database_id = DB_ID('RPM_Connector_Test'))
     ALTER DATABASE RPM_Connector_Test SET CHANGE_TRACKING = ON
         (CHANGE_RETENTION = 2 DAYS, AUTO_CLEANUP = ON);
+GO
+ALTER DATABASE RPM_Connector_Test SET ALLOW_SNAPSHOT_ISOLATION ON;
 GO
 -- Tests impersonate this login, so nobody needs its password: it is random and not shown.
 IF SUSER_ID('rpm_connector_test_reader') IS NULL
@@ -40,6 +42,8 @@ BEGIN
         CONSTRAINT pk_reading PRIMARY KEY (site, reading_no));
     ALTER TABLE dbo.reading ENABLE CHANGE_TRACKING;
 END;
+IF COL_LENGTH('dbo.reading', 'isDeleted') IS NULL
+    ALTER TABLE dbo.reading ADD isDeleted bit NOT NULL CONSTRAINT df_reading_deleted DEFAULT 0;
 IF OBJECT_ID('dbo.untracked') IS NULL
     CREATE TABLE dbo.untracked (id int NOT NULL PRIMARY KEY);
 IF USER_ID('rpm_connector_test_reader') IS NULL

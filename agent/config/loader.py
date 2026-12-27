@@ -1,14 +1,17 @@
 """F-01: load and validate source.yaml and classification.yaml (pydantic).
 
-Built so far: what F-03 needs. Column rules are checked for structure only; F-05 applies them.
+Built so far: what F-03 and F-04 need. Column rules are checked for structure only; F-05
+applies them.
 """
 import hashlib
 import re
 from dataclasses import dataclass
+from datetime import time
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, Mapping, TypeVar
+from zoneinfo import ZoneInfo
 
 import yaml
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StrictFloat,
@@ -36,6 +39,20 @@ def _regex(value: str) -> str:
         re.compile(value)
     except re.error:
         raise ValueError("not a regular expression") from None
+    return value
+
+
+def _clock_time(value: str) -> str:
+    if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", value):
+        raise ValueError("not a time written as HH:MM")
+    return value
+
+
+def _time_zone(value: str) -> str:
+    try:
+        ZoneInfo(value)
+    except (KeyError, ValueError, OSError):
+        raise ValueError("not a known time zone") from None
     return value
 
 
@@ -87,11 +104,55 @@ class TableConfig(_Model):
             raise ValueError("a key column is not listed")
         return self
 
+    @model_validator(mode="after")
+    def _patient_reference(self) -> "TableConfig":
+        if len(self._with_action("patient_key")) > 1:
+            raise ValueError("more than one patient_key column")
+        return self
+
+    def _with_action(self, action: str) -> list[str]:
+        return [name for name, column in self.columns.items() if column.action == action]
+
+    @property
+    def patient_key(self) -> str | None:
+        """The column that identifies a patient."""
+        return next(iter(self._with_action("patient_key")), None)
+
+    @property
+    def holds_patients(self) -> bool:
+        """The patient table is the one whose EHR-ID is tokenised."""
+        return bool(self._with_action("tokenise"))
+
 
 class ClassificationConfig(_Model):
     version: Positive
     on_unknown_column: Literal["fail_table"]
+    logical_delete_column: Name
     tables: Table[TableConfig]
+
+    @model_validator(mode="after")
+    def _logical_delete_is_listed(self) -> "ClassificationConfig":
+        for name, table in self.tables.items():
+            column = table.columns.get(self.logical_delete_column)
+            if (column is None or column.type != "boolean" or column.nullable
+                    or column.action != "keep"):
+                raise ValueError(f"{name}: the logical-delete column must be listed as a "
+                                 "non-null boolean with action keep")
+        return self
+
+    @model_validator(mode="after")
+    def _patients_come_first(self) -> "ClassificationConfig":
+        references = [name for name, table in self.tables.items() if table.patient_key]
+        patients = [name for name, table in self.tables.items() if table.holds_patients]
+        if len(patients) > 1 or (references and not patients):
+            raise ValueError("exactly one table must have a tokenise column")
+        for name in references:
+            table = self.tables[name]
+            if table.mode != "change_tracking":
+                raise ValueError(f"{name}: a table with a patient_key must use change_tracking")
+            if not table.holds_patients and patients[0] not in table.depends_on:
+                raise ValueError(f"{name}: must depend on {patients[0]}")
+        return self
 
 
 class ConnectionConfig(_Model):
@@ -104,10 +165,36 @@ class ConnectionConfig(_Model):
     validate_certificate: StrictBool
 
 
+ClockTime = Annotated[str, AfterValidator(_clock_time)]
+
+
+class WindowConfig(_Model):
+    start: ClockTime
+    end: ClockTime                     # earlier than start if the window crosses midnight
+    timezone: Annotated[str, AfterValidator(_time_zone)]
+
+    @model_validator(mode="after")
+    def _is_not_empty(self) -> "WindowConfig":
+        if self.start == self.end:
+            raise ValueError("start and end are the same")
+        return self
+
+    @property
+    def hours(self) -> tuple[time, time]:
+        return time.fromisoformat(self.start), time.fromisoformat(self.end)
+
+
+class TokenRetryConfig(_Model):
+    max_attempts: Positive
+    retry_after_minutes: Annotated[StrictInt, Field(ge=0)]
+
+
 class ExtractionConfig(_Model):
     batch_rows: Positive
     max_parallel: Positive
-    window: Name
+    max_batch_duration_minutes: Annotated[StrictInt, Field(ge=1, le=15)]
+    window: WindowConfig
+    token_retry: TokenRetryConfig
 
 
 class SourceConfig(_Model):
