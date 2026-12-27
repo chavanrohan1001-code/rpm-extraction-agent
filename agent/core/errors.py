@@ -11,6 +11,19 @@ class ConfigError(Exception):
         super().__init__(f"{code} {'; '.join(self.problems)}")
 
 
+class ExtractionError(Exception):
+    """An extraction failure described only by codes. `cause` is the code behind it, if any."""
+
+    def __init__(self, code: str, table: str | None = None, *, cause: str | None = None,
+                 retryable: bool = False) -> None:
+        self.code = code
+        self.table = table
+        self.cause = cause
+        self.retryable = retryable
+        super().__init__(" ".join([code, *([f"table={table}"] if table else []),
+                                   *([f"cause={cause}"] if cause else [])]))
+
+
 class ConnectorError(Exception):
     """A source failure described only by codes.
 

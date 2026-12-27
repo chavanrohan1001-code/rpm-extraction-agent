@@ -14,9 +14,25 @@ def column(**changes):
             **changes}
 
 
-def table(*depends_on, **changes):
+DELETED = {"isDeleted": column(type="boolean")}
+
+
+def table(*depends_on, columns=None, **changes):
+    if columns is None:
+        columns = {"id": column()}
     return {"mode": "full", "key": ["id"], "depends_on": list(depends_on),
-            "columns": {"id": column()}, **changes}
+            "columns": columns and {**columns, **DELETED}, **changes}
+
+
+def patient(**changes):
+    return table(mode="change_tracking", columns={
+        "id": column(action="patient_key"),
+        "ehr_id": column(type="string(20)", action="tokenise")}, **changes)
+
+
+def visit(*depends_on, **changes):
+    return table(*depends_on, columns={"id": column(), "patient": column(action="patient_key")},
+                 **{"mode": "change_tracking", **changes})
 
 
 @pytest.fixture
@@ -24,7 +40,8 @@ def load(tmp_path):
     (tmp_path / "source.yaml").write_bytes((REAL / "source.yaml").read_bytes())
 
     def load(tables, **changes):
-        content = {"version": 3, "on_unknown_column": "fail_table", "tables": tables, **changes}
+        content = {"version": 3, "on_unknown_column": "fail_table",
+                   "logical_delete_column": "isDeleted", "tables": tables, **changes}
         (tmp_path / "classification.yaml").write_text(yaml.safe_dump(content), encoding="utf-8")
         return load_config(tmp_path)
     load.dir = tmp_path
@@ -107,6 +124,73 @@ def test_errors_do_not_repeat_values(load):
     assert len(error.problems) == 2
     assert "SECRET" not in str(error)
     assert error.__context__ is None and error.__cause__ is None
+
+
+# Extraction settings
+
+@pytest.fixture
+def load_source(load):
+    def load_source(**changes):
+        source = yaml.safe_load((REAL / "source.yaml").read_text(encoding="utf-8"))
+        source["extraction"].update(changes)
+        (load.dir / "source.yaml").write_text(yaml.safe_dump(source), encoding="utf-8")
+        return load({"a": table()}).source.extraction
+    return load_source
+
+
+def test_extraction_settings_are_read(load_source):
+    settings = load_source()
+    assert (settings.window.start, settings.window.end) == ("22:00", "04:00")
+    assert settings.window.timezone == "Asia/Kolkata"
+    assert settings.token_retry.max_attempts == 5
+
+
+@pytest.mark.parametrize("change", [
+    {"window": "22:00-04:00"},
+    {"window": {"start": "22:00", "end": "22:00", "timezone": "UTC"}},
+    {"window": {"start": "24:00", "end": "04:00", "timezone": "UTC"}},
+    {"window": {"start": 1320, "end": "04:00", "timezone": "UTC"}},
+    {"window": {"start": "22:00", "end": "04:00", "timezone": "Mars/Base"}},
+    {"window": {"start": "22:00", "end": "04:00", "timezone": "../UTC"}},
+    {"window": {"start": "22:00", "end": "04:00"}},
+    {"max_batch_duration_minutes": 16}, {"max_batch_duration_minutes": 0},
+    {"batch_rows": 0}, {"max_parallel": 0},
+    {"token_retry": {"max_attempts": 0, "retry_after_minutes": 30}},
+])
+def test_bad_extraction_settings_are_refused(load_source, change):
+    assert error_from(load_source, **change).code == "CONFIG_INVALID"
+
+
+# Logical deletion and patients
+
+@pytest.mark.parametrize("change", [
+    {"type": "tinyint"}, {"nullable": True}, {"action": "drop"}])
+def test_logical_delete_column_must_be_a_kept_boolean(load, change):
+    bad = table()
+    bad["columns"]["isDeleted"] = column(**{"type": "boolean", **change})
+    assert "a: the logical-delete column" in str(error_from(load, {"a": bad}))
+
+
+def test_logical_delete_column_is_required_on_every_table(load):
+    bad = table()
+    del bad["columns"]["isDeleted"]
+    assert "b: the logical-delete column" in str(error_from(load, {"a": table(), "b": bad}))
+
+
+def test_patient_table_is_found_by_its_token_column(load):
+    tables = load({"people": patient(), "visit": visit("people")}).classification.tables
+    assert tables["people"].holds_patients and not tables["visit"].holds_patients
+    assert tables["visit"].patient_key == "patient"
+
+
+@pytest.mark.parametrize("tables, message", [
+    ({"visit": visit()}, "exactly one table"),
+    ({"a": patient(), "b": patient()}, "exactly one table"),
+    ({"people": patient(), "visit": visit()}, "visit: must depend on people"),
+    ({"people": patient(), "visit": visit("people", mode="full")}, "must use change_tracking"),
+])
+def test_patient_references_are_checked(load, tables, message):
+    assert message in str(error_from(load, tables))
 
 
 # Dependencies

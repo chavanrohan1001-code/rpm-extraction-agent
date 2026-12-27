@@ -1,5 +1,6 @@
-version: 2
+version: 3
 on_unknown_column: fail_table
+logical_delete_column: isDeleted
 tables:
   time_zone:
     mode: full
@@ -9,6 +10,7 @@ tables:
       zone_id: {type: integer, nullable: false, class: reference, action: keep}
       iana_name: {type: string(40), nullable: true, class: reference, action: keep}
       windows_name: {type: unicode_string(128), nullable: false, class: reference, action: keep}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   symptom_definition:
     mode: full
     key: [symptom_id]
@@ -20,6 +22,7 @@ tables:
       category_no: {type: integer, nullable: true, class: reference, action: keep}
       is_severe: {type: boolean, nullable: true, class: reference, action: keep}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   provider:
     mode: full
     key: [provider_id]
@@ -28,6 +31,7 @@ tables:
       provider_id: {type: integer, nullable: false, class: operational, action: keep}
       provider_name: {type: unicode_string(100), nullable: true, class: staff_pii, action: drop}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   patient:
     mode: change_tracking
     key: [patient_id]
@@ -43,6 +47,7 @@ tables:
       zone_id: {type: integer, nullable: true, class: operational, action: keep}
       last_modified_utc: {type: datetime(0), nullable: true, class: technical, action: technical}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   patient_provider_assignment:
     mode: change_tracking
     key: [assignment_id]
@@ -54,6 +59,7 @@ tables:
       start_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       end_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   wearable_device:
     mode: change_tracking
     key: [device_id]
@@ -62,6 +68,7 @@ tables:
       device_id: {type: string(12), nullable: false, class: linkable, action: keep}
       device_status: {type: string(10), nullable: true, class: operational, action: keep}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   device_assignment:
     mode: change_tracking
     key: [assignment_id]
@@ -73,6 +80,7 @@ tables:
       start_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       end_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}
   symptom_observation:
     mode: change_tracking
     key: [observation_id]
@@ -92,3 +100,4 @@ tables:
       supersedes_observation_id: {type: long, nullable: true, class: linkable, action: keep}
       last_modified_utc: {type: datetime(0), nullable: true, class: technical, action: technical}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
+      isDeleted: {type: boolean, nullable: false, class: operational, action: keep}

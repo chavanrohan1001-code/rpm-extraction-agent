@@ -12,5 +12,12 @@ connection:
 extraction:
   batch_rows: 100000
   max_parallel: 4
-  window: "22:00-04:00"
+  max_batch_duration_minutes: 15
+  window:
+    start: "22:00"
+    end: "04:00"                   # the next day
+    timezone: Asia/Kolkata
+  token_retry:                     # records whose patient has no token yet
+    max_attempts: 5
+    retry_after_minutes: 30
 staging_path: ./staging

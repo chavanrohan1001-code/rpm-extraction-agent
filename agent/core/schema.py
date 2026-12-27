@@ -81,6 +81,10 @@ class Alert:
     actual_key: tuple[str, ...] | None = None
     failed_dependencies: tuple[str, ...] | None = None
     connector_code: str | None = None
+    change_version: int | None = None       # from here on, extraction failures only (F-04)
+    retry_count: int | None = None
+    recovery_status: str | None = None
+    raised_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Fields that do not apply are left out."""

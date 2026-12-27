@@ -14,7 +14,8 @@ DEPENDS_ON = {"observation": ["assignment"], "assignment": ["patient"], "patient
               "provider": []}
 GOOD = TableSchema({"site": Column("string(5)", "varchar(5)", False),
                     "no": Column("integer", "int", False),
-                    "rate": Column("decimal(10,2)", "decimal(10,2)", True)}, ("site", "no"))
+                    "rate": Column("decimal(10,2)", "decimal(10,2)", True),
+                    "isDeleted": Column("boolean", "bit", False)}, ("site", "no"))
 
 
 class Source:
@@ -45,7 +46,7 @@ def config():
     columns = {name: {"type": c.type, "nullable": c.nullable, "class": "operational",
                       "action": "keep"} for name, c in GOOD.columns.items()}
     classification = ClassificationConfig.model_validate({
-        "version": 7, "on_unknown_column": "fail_table",
+        "version": 7, "on_unknown_column": "fail_table", "logical_delete_column": "isDeleted",
         "tables": {name: {"mode": "full", "key": GOOD.key, "depends_on": depends_on,
                           "columns": columns} for name, depends_on in DEPENDS_ON.items()}})
     return Config(None, classification, _table_order(classification.tables), "abc")
