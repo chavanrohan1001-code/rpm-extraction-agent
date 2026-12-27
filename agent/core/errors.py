@@ -1,4 +1,14 @@
 """Coded errors shared by the pipeline and its replaceable parts."""
+from collections.abc import Sequence
+
+
+class ConfigError(Exception):
+    """Configuration that cannot be used. Problems name fields and tables, never values."""
+
+    def __init__(self, code: str, problems: Sequence[str]) -> None:
+        self.code = code
+        self.problems = tuple(problems)
+        super().__init__(f"{code} {'; '.join(self.problems)}")
 
 
 class ConnectorError(Exception):

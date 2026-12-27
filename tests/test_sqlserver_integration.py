@@ -10,7 +10,7 @@ import pytest
 
 from agent.connectors.sqlserver import SqlServerConnector, SqlServerSettings, open_connection
 from agent.core.errors import ConnectorError
-from agent.core.interfaces import Change, TableSchema
+from agent.core.interfaces import Change, Column, TableSchema
 
 SERVER = os.environ.get("RPM_TEST_SQLSERVER")
 pytestmark = [
@@ -64,9 +64,20 @@ def read_all(connector, table, key, limit):
 def test_describe_schema(connector):
     schema = connector.describe_schema()
     assert schema["device"] == TableSchema(
-        {"device_id": "varchar(12)", "device_status": "varchar(10)", "row_ver": "timestamp"},
+        {"device_id": Column("string(12)", "varchar(12)", False),
+         "device_status": Column("string(10)", "varchar(10)", False),
+         "row_ver": Column("rowversion", "timestamp", False)},
         ("device_id",))
     assert schema["reading"].key == ("site", "reading_no")
+    assert schema["reading"].columns["note"] == Column("unicode_string(50)", "nvarchar(50)", True)
+
+
+def test_describe_schema_includes_unconfigured_but_not_system_tables(settings, admin):
+    system = admin.execute("SELECT name FROM sys.tables WHERE is_ms_shipped = 1").fetchall()
+    with SqlServerConnector(settings, {"device": ["device_id"]}, connect_as_reader) as connector:
+        found = set(connector.describe_schema())
+    assert set(TABLES) <= found
+    assert not found & {row[0] for row in system}
 
 
 def test_text_key_pages_without_gaps_or_repeats(admin, connector):

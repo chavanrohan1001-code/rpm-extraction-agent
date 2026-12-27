@@ -9,7 +9,7 @@ from typing import Any, TypeVar
 import pyodbc
 
 from agent.core.errors import ConnectorError
-from agent.core.interfaces import Change, Position, Row, TableSchema
+from agent.core.interfaces import Change, Column, Position, Row, TableSchema
 
 T = TypeVar("T")
 
@@ -32,10 +32,32 @@ CROSS APPLY sys.fn_my_permissions(
 WHERE o.type IN ('U', 'V', 'P') AND o.is_ms_shipped = 0
 """
 
+# Sizes are carried over. A type that is not listed is unsupported, and fails its table.
+_GENERAL_TYPES = {
+    "bit": "boolean",
+    "tinyint": "tinyint",
+    "smallint": "short",
+    "int": "integer",
+    "bigint": "long",
+    "decimal": "decimal",
+    "numeric": "decimal",
+    "real": "float",
+    "float": "double",
+    "varchar": "string",
+    "char": "fixed_string",
+    "nvarchar": "unicode_string",
+    "nchar": "fixed_unicode_string",
+    "date": "date",
+    "time": "time",
+    "datetime2": "datetime",
+    "datetimeoffset": "datetime_offset",
+    "timestamp": "rowversion",      # SQL Server's name for rowversion; it is not a date
+}
+
 # Alias types such as sysname are reported as their base type.
 _SCHEMA_SQL = """
 SELECT t.name, c.name, COALESCE(b.name, TYPE_NAME(c.user_type_id)),
-       c.max_length, c.precision, c.scale, k.key_ordinal
+       c.max_length, c.precision, c.scale, c.is_nullable, k.key_ordinal
 FROM sys.tables AS t
 JOIN sys.columns AS c ON c.object_id = t.object_id
 LEFT JOIN sys.types AS b ON b.user_type_id = c.system_type_id
@@ -45,7 +67,7 @@ LEFT JOIN (
     JOIN sys.index_columns AS ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
     WHERE i.is_primary_key = 1
 ) AS k ON k.object_id = c.object_id AND k.column_id = c.column_id
-WHERE t.schema_id = SCHEMA_ID(?)
+WHERE t.schema_id = SCHEMA_ID(?) AND t.is_ms_shipped = 0
 ORDER BY t.name, c.column_id
 """
 
@@ -122,18 +144,7 @@ class SqlServerConnector:
     def describe_schema(self) -> dict[str, TableSchema]:
         rows = self._run(
             lambda c: c.execute(_SCHEMA_SQL, self._settings.schema).fetchall())
-        columns: dict[str, dict[str, str]] = {}
-        keys: dict[str, list[tuple[int, str]]] = {}
-        for table, column, base, length, precision, scale, ordinal in rows:
-            if table not in self._tables:
-                continue
-            columns.setdefault(table, {})[column] = _full_type(base, length, precision, scale)
-            if ordinal:
-                keys.setdefault(table, []).append((ordinal, column))
-        self._schema = {
-            table: TableSchema(found, tuple(name for _, name in sorted(keys.get(table, []))))
-            for table, found in columns.items()
-        }
+        self._schema = _schemas(rows)
         return dict(self._schema)
 
     def current_position(self) -> Position:
@@ -326,11 +337,32 @@ def _after_key(schema: TableSchema, after_key: Row) -> tuple[str, list[Any]]:
     """
     branches, values = [], []
     for i, last in enumerate(schema.key):
-        terms = [f"{_quote(k)} = CAST(? AS {schema.columns[k]})" for k in schema.key[:i]]
-        terms.append(f"{_quote(last)} > CAST(? AS {schema.columns[last]})")
+        terms = [f"{_quote(k)} = CAST(? AS {schema.columns[k].native_type})"
+                 for k in schema.key[:i]]
+        terms.append(f"{_quote(last)} > CAST(? AS {schema.columns[last].native_type})")
         branches.append(f"({' AND '.join(terms)})")
         values += [after_key[k] for k in schema.key[:i + 1]]
     return f" WHERE {' OR '.join(branches)}", values
+
+
+def _schemas(rows: Sequence[Sequence[Any]]) -> dict[str, TableSchema]:
+    """Build the schema of each table from the rows of _SCHEMA_SQL."""
+    columns: dict[str, dict[str, Column]] = {}
+    keys: dict[str, list[tuple[int, str]]] = {}
+    for table, name, base, length, precision, scale, nullable, ordinal in rows:
+        native = _full_type(base, length, precision, scale)
+        columns.setdefault(table, {})[name] = Column(
+            _general_type(native), native, None if nullable is None else bool(nullable))
+        if ordinal:
+            keys.setdefault(table, []).append((ordinal, name))
+    return {table: TableSchema(found, tuple(name for _, name in sorted(keys.get(table, []))))
+            for table, found in columns.items()}
+
+
+def _general_type(native: str) -> str | None:
+    base, bracket, size = native.partition("(")
+    general = _GENERAL_TYPES.get(base)
+    return general and general + bracket + size
 
 
 def _full_type(base: str, length: int, precision: int, scale: int) -> str:

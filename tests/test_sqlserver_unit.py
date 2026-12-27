@@ -3,20 +3,21 @@ import traceback
 import pyodbc
 import pytest
 
+from agent.config.loader import _COLUMN_TYPE
 from agent.connectors import sqlserver
 from agent.connectors.sqlserver import SqlServerConnector, SqlServerSettings
 from agent.core.errors import ConnectorError
-from agent.core.interfaces import Change, TableSchema
+from agent.core.interfaces import Change, Column, TableSchema
 
 TABLES = {"visit": ["site", "visit_no", "note"], "log": ["message"]}
-# table, column, type, max_length, precision, scale, key ordinal
+# table, column, type, max_length, precision, scale, nullable, key ordinal
 SCHEMA_ROWS = [
-    ("log", "message", "nvarchar", -1, 0, 0, None),
-    ("other", "id", "int", 4, 10, 0, 1),
-    ("visit", "visit_no", "int", 4, 10, 0, 2),
-    ("visit", "site", "varchar", 12, 0, 0, 1),
-    ("visit", "note", "nvarchar", 100, 0, 0, None),
-    ("visit", "added_later", "decimal", 9, 10, 2, None),
+    ("log", "message", "nvarchar", -1, 0, 0, True, None),
+    ("other", "id", "int", 4, 10, 0, False, 1),
+    ("visit", "visit_no", "int", 4, 10, 0, False, 2),
+    ("visit", "site", "varchar", 12, 0, 0, False, 1),
+    ("visit", "note", "nvarchar", 100, 0, 0, True, None),
+    ("visit", "added_later", "decimal", 9, 10, 2, None, None),
 ]
 POSITION = {"engine": "sqlserver", "version": 5}
 
@@ -163,12 +164,31 @@ def test_refuses_sysadmin_or_unknown(server, connector, answer):
 
 # Schema
 
-def test_describe_schema_reports_all_columns_and_key_order(connector):
+def test_describe_schema_reports_all_tables_columns_and_key_order(connector):
     assert connector.describe_schema() == {
-        "log": TableSchema({"message": "nvarchar(max)"}, ()),
-        "visit": TableSchema({"visit_no": "int", "site": "varchar(12)", "note": "nvarchar(50)",
-                              "added_later": "decimal(10,2)"}, ("site", "visit_no")),
+        "log": TableSchema({"message": Column("unicode_string(max)", "nvarchar(max)", True)}, ()),
+        "other": TableSchema({"id": Column("integer", "int", False)}, ("id",)),
+        "visit": TableSchema({
+            "visit_no": Column("integer", "int", False),
+            "site": Column("string(12)", "varchar(12)", False),
+            "note": Column("unicode_string(50)", "nvarchar(50)", True),
+            "added_later": Column("decimal(10,2)", "decimal(10,2)", None),
+        }, ("site", "visit_no")),
     }
+
+
+@pytest.mark.parametrize("native, general", [
+    ("datetime2(0)", "datetime(0)"), ("timestamp", "rowversion"), ("char(3)", "fixed_string(3)"),
+    ("numeric(5,2)", "decimal(5,2)"), ("datetime", None), ("money", None), ("xml", None),
+])
+def test_general_type(native, general):
+    assert sqlserver._general_type(native) == general
+
+
+@pytest.mark.parametrize("base", sqlserver._GENERAL_TYPES)
+def test_every_general_type_can_be_written_in_the_yaml(base):
+    general = sqlserver._general_type(sqlserver._full_type(base, 8, 5, 2))
+    assert _COLUMN_TYPE.fullmatch(general)
 
 
 def test_missing_table_is_left_out_and_fails_only_when_read(server):
@@ -217,7 +237,7 @@ def test_partial_key_and_bad_limit_are_refused(connector):
 
 
 def test_identifiers_are_quoted(server):
-    server.answers["sys.columns"] = [("a]b", "c]d", "int", 4, 10, 0, 1)]
+    server.answers["sys.columns"] = [("a]b", "c]d", "int", 4, 10, 0, False, 1)]
     connector = SqlServerConnector(SqlServerSettings("db.example", "Source"),
                                    {"a]b": ["c]d"]}, server.connect)
     connector.full_read("a]b", None, 1)
