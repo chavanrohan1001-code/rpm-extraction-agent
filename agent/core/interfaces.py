@@ -7,8 +7,15 @@ Position = dict[str, Any]          # opaque; only the connector reads it
 
 
 @dataclass(frozen=True)
+class Column:
+    type: str | None               # general type, the same for every engine; None if unsupported
+    native_type: str               # the engine's own full type; only the connector interprets it
+    nullable: bool | None          # None if the connector cannot tell
+
+
+@dataclass(frozen=True)
 class TableSchema:
-    columns: dict[str, str]        # column name to full type, in table order
+    columns: dict[str, Column]     # by column name, in table order
     key: tuple[str, ...]           # key columns in key order; empty if there is no key
 
 
@@ -20,7 +27,7 @@ class Change:
 
 
 class Connector(Protocol):
-    def describe_schema(self) -> dict[str, TableSchema]: ...
+    def describe_schema(self) -> dict[str, TableSchema]: ...    # includes unconfigured tables
     def current_position(self) -> Position: ...
     def full_read(self, table: str, after_key: Row | None, limit: int) -> list[Row]: ...
     def changes_since(self, table: str, position: Position) -> Iterable[Change]: ...

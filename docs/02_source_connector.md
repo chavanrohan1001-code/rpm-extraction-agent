@@ -22,15 +22,19 @@ depend on which engine is used.
 
 | Operation | Returns |
 |---|---|
-| `describe_schema()` | Tables, columns, types, and key columns in key order |
+| `describe_schema()` | Tables, columns, types, nullability, and key columns in key order |
 | `current_position()` | An opaque change position |
 | `full_read(table, after_key, limit)` | Rows ordered by key |
 | `changes_since(table, position)` | Inserted, updated and deleted rows |
 | `position_is_valid(table, position)` | False if change history has expired |
 
-`describe_schema()` returns every actual column of the configured tables, including columns
-not in the YAML. A configured table that does not exist, or that the account cannot see, is
-left out, so F-03 can fail that table alone.
+`describe_schema()` returns every table in the configured schema except system tables, with
+all their columns, so F-03 can find tables and columns that are not in the YAML. A table that
+does not exist, or that the account cannot see, is left out. F-03 then fails a configured
+table alone, but it cannot report an unlisted table that the account cannot see.
+
+Each column has a general type for comparison (listed in the F-03 document) and the engine's
+own type, which the connector uses when paging.
 
 `changes_since()` checks the position before and after reading. If it raises, discard the
 rows already received and restart from the saved position.

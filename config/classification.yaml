@@ -1,86 +1,94 @@
-version: 1
+version: 2
 on_unknown_column: fail_table
 tables:
   time_zone:
     mode: full
     key: [zone_id]
+    depends_on: []
     columns:
-      zone_id: {class: reference, action: keep}
-      iana_name: {class: reference, action: keep}
-      windows_name: {class: reference, action: keep}
+      zone_id: {type: integer, nullable: false, class: reference, action: keep}
+      iana_name: {type: string(40), nullable: true, class: reference, action: keep}
+      windows_name: {type: unicode_string(128), nullable: false, class: reference, action: keep}
   symptom_definition:
     mode: full
     key: [symptom_id]
+    depends_on: []
     columns:
-      symptom_id: {class: reference, action: keep}
-      symptom_code: {class: reference, action: keep}
-      symptom_name: {class: reference, action: keep}
-      category_no: {class: reference, action: keep}
-      is_severe: {class: reference, action: keep}
-      row_ver: {class: technical, action: technical}
+      symptom_id: {type: integer, nullable: false, class: reference, action: keep}
+      symptom_code: {type: string(10), nullable: true, class: reference, action: keep}
+      symptom_name: {type: string(50), nullable: true, class: reference, action: keep}
+      category_no: {type: integer, nullable: true, class: reference, action: keep}
+      is_severe: {type: boolean, nullable: true, class: reference, action: keep}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
   provider:
     mode: full
     key: [provider_id]
+    depends_on: []
     columns:
-      provider_id: {class: operational, action: keep}
-      provider_name: {class: staff_pii, action: drop}
-      row_ver: {class: technical, action: technical}
+      provider_id: {type: integer, nullable: false, class: operational, action: keep}
+      provider_name: {type: unicode_string(100), nullable: true, class: staff_pii, action: drop}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
   patient:
     mode: change_tracking
     key: [patient_id]
+    depends_on: []
     columns:
-      patient_id: {class: linkable, action: patient_key}
-      ehr_id: {class: linkable, action: tokenise, rules: {required: true, regex: '^EHR\d{7}$', unique: true}}
-      first_name: {class: direct_pii, action: encrypt}
-      last_name: {class: direct_pii, action: encrypt}
-      phone: {class: direct_pii, action: encrypt}
-      email: {class: direct_pii, action: encrypt}
-      street_address: {class: direct_pii, action: encrypt}
-      zone_id: {class: operational, action: keep}
-      last_modified_utc: {class: technical, action: technical}
-      row_ver: {class: technical, action: technical}
+      patient_id: {type: integer, nullable: false, class: linkable, action: patient_key}
+      ehr_id: {type: string(20), nullable: true, class: linkable, action: tokenise, rules: {required: true, regex: '^EHR\d{7}$', unique: true}}
+      first_name: {type: unicode_string(50), nullable: true, class: direct_pii, action: encrypt}
+      last_name: {type: unicode_string(50), nullable: true, class: direct_pii, action: encrypt}
+      phone: {type: string(20), nullable: true, class: direct_pii, action: encrypt}
+      email: {type: string(100), nullable: true, class: direct_pii, action: encrypt}
+      street_address: {type: unicode_string(150), nullable: true, class: direct_pii, action: encrypt}
+      zone_id: {type: integer, nullable: true, class: operational, action: keep}
+      last_modified_utc: {type: datetime(0), nullable: true, class: technical, action: technical}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
   patient_provider_assignment:
     mode: change_tracking
     key: [assignment_id]
+    depends_on: [patient, provider]
     columns:
-      assignment_id: {class: linkable, action: keep}
-      patient_id: {class: linkable, action: patient_key}
-      provider_id: {class: operational, action: keep}
-      start_utc: {class: operational, action: keep}
-      end_utc: {class: operational, action: keep}
-      row_ver: {class: technical, action: technical}
+      assignment_id: {type: integer, nullable: false, class: linkable, action: keep}
+      patient_id: {type: integer, nullable: true, class: linkable, action: patient_key}
+      provider_id: {type: integer, nullable: true, class: operational, action: keep}
+      start_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
+      end_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
   wearable_device:
     mode: change_tracking
     key: [device_id]
+    depends_on: []
     columns:
-      device_id: {class: linkable, action: keep}
-      device_status: {class: operational, action: keep}
-      row_ver: {class: technical, action: technical}
+      device_id: {type: string(12), nullable: false, class: linkable, action: keep}
+      device_status: {type: string(10), nullable: true, class: operational, action: keep}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
   device_assignment:
     mode: change_tracking
     key: [assignment_id]
+    depends_on: [patient, wearable_device]
     columns:
-      assignment_id: {class: linkable, action: keep}
-      patient_id: {class: linkable, action: patient_key}
-      device_id: {class: linkable, action: keep}
-      start_utc: {class: operational, action: keep}
-      end_utc: {class: operational, action: keep}
-      row_ver: {class: technical, action: technical}
+      assignment_id: {type: integer, nullable: false, class: linkable, action: keep}
+      patient_id: {type: integer, nullable: true, class: linkable, action: patient_key}
+      device_id: {type: string(12), nullable: true, class: linkable, action: keep}
+      start_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
+      end_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
   symptom_observation:
     mode: change_tracking
     key: [observation_id]
+    depends_on: [patient, symptom_definition]
     columns:
-      observation_id: {class: linkable, action: keep}
-      patient_id: {class: linkable, action: patient_key}
-      symptom_id: {class: clinical, action: keep}
-      severity: {class: clinical, action: keep, rules: {required: true, min: 1, max: 10}}
-      event_time_utc: {class: clinical, action: keep}
-      event_time_local: {class: clinical, action: keep}
-      iana_time_zone: {class: clinical, action: keep, rules: {required: true}}
-      reported_by: {class: clinical, action: keep}
-      patient_note: {class: free_text, action: encrypt}
-      status: {class: clinical, action: keep}
-      version_no: {class: clinical, action: keep}
-      supersedes_observation_id: {class: linkable, action: keep}
-      last_modified_utc: {class: technical, action: technical}
-      row_ver: {class: technical, action: technical}
+      observation_id: {type: long, nullable: false, class: linkable, action: keep}
+      patient_id: {type: integer, nullable: false, class: linkable, action: patient_key}
+      symptom_id: {type: integer, nullable: false, class: clinical, action: keep}
+      severity: {type: integer, nullable: true, class: clinical, action: keep, rules: {required: true, min: 1, max: 10}}
+      event_time_utc: {type: datetime(0), nullable: true, class: clinical, action: keep}
+      event_time_local: {type: datetime(0), nullable: true, class: clinical, action: keep}
+      iana_time_zone: {type: string(40), nullable: true, class: clinical, action: keep, rules: {required: true}}
+      reported_by: {type: string(10), nullable: true, class: clinical, action: keep}
+      patient_note: {type: unicode_string(400), nullable: true, class: free_text, action: encrypt}
+      status: {type: string(12), nullable: true, class: clinical, action: keep}
+      version_no: {type: integer, nullable: true, class: clinical, action: keep}
+      supersedes_observation_id: {type: long, nullable: true, class: linkable, action: keep}
+      last_modified_utc: {type: datetime(0), nullable: true, class: technical, action: technical}
+      row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
