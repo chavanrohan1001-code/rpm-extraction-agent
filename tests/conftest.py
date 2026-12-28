@@ -12,10 +12,11 @@ class World:
         self.source = fakes.Source(self.config)
         self.output, self.state = fakes.Output(), fakes.State()
         self.tokens, self.clock = fakes.Tokens(), fakes.Clock()
+        self.identities = fakes.Identities()
 
     def run(self):
         return run_extraction(self.config, self.source, self.output, self.state, self.tokens,
-                              self.clock.now, self.clock.slept.append)
+                              self.identities, self.clock.now, self.clock.slept.append)
 
     def checkpoint(self, table):
         return self.state.tables[table].checkpoint["v"]

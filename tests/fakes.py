@@ -1,4 +1,4 @@
-"""In-memory stand-ins for the source, output, state and tokens."""
+"""In-memory stand-ins for the source, output, state, tokens and identity registry."""
 import copy
 import threading
 from contextlib import contextmanager
@@ -6,19 +6,25 @@ from datetime import datetime, timedelta, timezone
 
 from agent.config.loader import ClassificationConfig, Config, SourceConfig, _table_order
 from agent.core.errors import ConnectorError, ExtractionError
-from agent.core.interfaces import Change, Column, TableSchema, Tracking
+from agent.core.interfaces import Change, Column, Reason, TableSchema, Tracking
 
 OPEN_AT = datetime(2030, 1, 1, 18, 0, tzinfo=timezone.utc)       # 23:30 in Asia/Kolkata
 CLOSED_AT = datetime(2030, 1, 1, 6, 0, tzinfo=timezone.utc)
 SECRET = "SECRET-VALUE"
-EHR = "EHR7654321"
+EHR = "EHR765"               # every EHR-ID starts with this
 
 
 def _table(mode, depends_on=(), **actions):
     columns = {"id": "keep", **actions, "note": "encrypt", "isDeleted": "keep"}
-    return {"mode": mode, "key": ["id"], "depends_on": list(depends_on), "columns": {
-        name: {"type": "boolean" if name == "isDeleted" else "integer", "nullable": False,
+    types = {"isDeleted": "boolean", "note": "string(20)", "ehr": "string(10)"}
+    table = {"mode": mode, "key": ["id"], "depends_on": list(depends_on), "columns": {
+        name: {"type": types.get(name, "integer"), "nullable": name in ("ehr", "person"),
                "class": "operational", "action": action} for name, action in columns.items()}}
+    if "ehr" in columns:
+        table["columns"]["ehr"]["rules"] = {
+            "required": True, "regex": r"^EHR\d{7}$", "unique": True,
+            "reasons": {"required": "EHR_MISSING", "regex": "EHR_FORMAT"}}
+    return table
 
 
 TABLES = {
@@ -30,7 +36,7 @@ TABLES = {
 
 
 def make_config(batch_rows=2, max_parallel=1, tables=TABLES, max_attempts=2,
-                retry_after_minutes=30):
+                retry_after_minutes=30, sha256="hash"):
     source = SourceConfig.model_validate({
         "source_id": "s", "organisation_id": "o", "connector": "sqlserver",
         "connection": {"server": "localhost", "database": "d", "schema": "dbo", "driver": "x",
@@ -41,11 +47,11 @@ def make_config(batch_rows=2, max_parallel=1, tables=TABLES, max_attempts=2,
                        "window": {"start": "22:00", "end": "04:00", "timezone": "Asia/Kolkata"},
                        "token_retry": {"max_attempts": max_attempts,
                                        "retry_after_minutes": retry_after_minutes}},
-        "staging_path": "./staging"})
+        "quarantine": {"review_after_days": 90}, "staging_path": "./staging"})
     classification = ClassificationConfig.model_validate({
         "version": 3, "on_unknown_column": "fail_table", "logical_delete_column": "isDeleted",
-        "tables": tables})
-    return Config(source, classification, _table_order(classification.tables), "hash")
+        "reason_order": list(Reason), "tables": tables})
+    return Config(source, classification, _table_order(classification.tables), sha256)
 
 
 class Clock:
@@ -86,7 +92,7 @@ class Source:
         self.version += 1
         new = id not in self.rows[table]
         row = self.rows[table].get(id) or {
-            name: SECRET if name == "note" else EHR if name == "ehr" else None
+            name: SECRET if name == "note" else f"{EHR}{id:04d}" if name == "ehr" else None
             for name in self.columns[table]} | {"id": id, "isDeleted": False}
         self.rows[table][id] = {**row, **values}
         first = self.changed[table].get(id, (0, "I" if new else "U"))[1]
@@ -214,7 +220,7 @@ class Output(Faults):
         for (id, version), record in self.committed.get(table, {}).items():
             if id not in latest or version > latest[id].change_version:
                 latest[id] = record
-        return {id: r.row for id, r in latest.items() if r.source_operation != "DELETE"}
+        return {id: r.row for id, r in latest.items() if r.row is not None}
 
 
 class State(Faults):
@@ -223,6 +229,8 @@ class State(Faults):
         self.tables = {}
         self.held = {}
         self.quarantined = {}
+        self.history = []
+        self.keys = {}                  # table -> accepted keys
         self.audits = []
 
     def load(self, table):
@@ -250,9 +258,26 @@ class State(Faults):
         return [r for (t, _), r in self.quarantined.items() if t == table
                 and r.status != "RESOLVED"]
 
-    def save_quarantine(self, records):
+    def save_quarantine(self, records, attempts):
         self.check("quarantine")
         self.quarantined.update({(r.table, r.key["id"]): r for r in records})
+        self.history.extend(attempts)
+
+    def held_patients(self, table, patient_ids):
+        self.check("held")
+        return {r.key["id"] for r in self.quarantine(table)} & set(patient_ids)
+
+    def replace_accepted(self, table, keys):
+        self.check("accepted keys")
+        self.keys[table] = set(keys)
+
+    def update_accepted(self, table, added, removed):
+        self.check("accepted keys")
+        if table in self.keys:
+            self.keys[table] = (self.keys[table] | set(added)) - set(removed)
+
+    def accepted(self, table, keys):
+        return self.keys[table] & set(keys)
 
     def record_audit(self, audit):
         self.check("audit")
@@ -274,3 +299,37 @@ class Tokens:
         if self.error:
             raise self.error
         return set(patient_ids) - self.missing
+
+
+class Identities(Faults):
+    """Keeps EHR-IDs as they are; the real registry stores a keyed hash."""
+
+    def __init__(self):
+        super().__init__()
+        self.owners = {}
+        self.lock = threading.Lock()
+
+    def _conflict(self, patient, ehr):
+        owner = self.owners.get(ehr)
+        if owner == patient:
+            return None
+        if owner is not None:
+            return Reason.EHR_DUPLICATE
+        return Reason.IDENTITY_CONFLICT if patient in self.owners.values() else None
+
+    def check(self, ehr_ids):
+        Faults.check(self, "check")
+        found = {patient: self._conflict(patient, ehr) for patient, ehr in ehr_ids.items()}
+        return {patient: reason for patient, reason in found.items() if reason}
+
+    def register(self, ehr_ids):
+        Faults.check(self, "register")
+        conflicts = {}
+        with self.lock:
+            for patient, ehr in ehr_ids.items():
+                reason = self._conflict(patient, ehr)
+                if reason:
+                    conflicts[patient] = reason
+                else:
+                    self.owners[ehr] = patient
+        return conflicts

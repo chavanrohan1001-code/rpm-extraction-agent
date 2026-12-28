@@ -1,6 +1,18 @@
-version: 3
+version: 4
 on_unknown_column: fail_table
 logical_delete_column: isDeleted
+reason_order:                        # the first one that applies is the record's reason
+  - EHR_MISSING
+  - EHR_FORMAT
+  - EHR_DUPLICATE
+  - IDENTITY_CONFLICT
+  - PATIENT_HELD
+  - TOKEN_MISSING
+  - SEVERITY_RANGE
+  - TIMEZONE_MISSING
+  - REFERENCE_NOT_FOUND
+  - VALIDATION_FAILED
+  - LEAK_SCAN_HIT
 tables:
   time_zone:
     mode: full
@@ -38,7 +50,7 @@ tables:
     depends_on: []
     columns:
       patient_id: {type: integer, nullable: false, class: linkable, action: patient_key}
-      ehr_id: {type: string(20), nullable: true, class: linkable, action: tokenise, rules: {required: true, regex: '^EHR\d{7}$', unique: true}}
+      ehr_id: {type: string(20), nullable: true, class: linkable, action: tokenise, rules: {required: true, regex: '^EHR\d{7}$', unique: true, reasons: {required: EHR_MISSING, regex: EHR_FORMAT}}}
       first_name: {type: unicode_string(50), nullable: true, class: direct_pii, action: encrypt}
       last_name: {type: unicode_string(50), nullable: true, class: direct_pii, action: encrypt}
       phone: {type: string(20), nullable: true, class: direct_pii, action: encrypt}
@@ -54,8 +66,8 @@ tables:
     depends_on: [patient, provider]
     columns:
       assignment_id: {type: integer, nullable: false, class: linkable, action: keep}
-      patient_id: {type: integer, nullable: true, class: linkable, action: patient_key}
-      provider_id: {type: integer, nullable: true, class: operational, action: keep}
+      patient_id: {type: integer, nullable: true, class: linkable, action: patient_key, rules: {required: true}}
+      provider_id: {type: integer, nullable: true, class: operational, action: keep, rules: {references: provider}}
       start_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       end_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
@@ -75,8 +87,8 @@ tables:
     depends_on: [patient, wearable_device]
     columns:
       assignment_id: {type: integer, nullable: false, class: linkable, action: keep}
-      patient_id: {type: integer, nullable: true, class: linkable, action: patient_key}
-      device_id: {type: string(12), nullable: true, class: linkable, action: keep}
+      patient_id: {type: integer, nullable: true, class: linkable, action: patient_key, rules: {required: true}}
+      device_id: {type: string(12), nullable: true, class: linkable, action: keep, rules: {references: wearable_device}}
       start_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       end_utc: {type: datetime(0), nullable: true, class: operational, action: keep}
       row_ver: {type: rowversion, nullable: false, class: technical, action: technical}
@@ -85,14 +97,15 @@ tables:
     mode: change_tracking
     key: [observation_id]
     depends_on: [patient, symptom_definition]
+    event_time: event_time_utc
     columns:
       observation_id: {type: long, nullable: false, class: linkable, action: keep}
       patient_id: {type: integer, nullable: false, class: linkable, action: patient_key}
-      symptom_id: {type: integer, nullable: false, class: clinical, action: keep}
-      severity: {type: integer, nullable: true, class: clinical, action: keep, rules: {required: true, min: 1, max: 10}}
+      symptom_id: {type: integer, nullable: false, class: clinical, action: keep, rules: {references: symptom_definition}}
+      severity: {type: integer, nullable: true, class: clinical, action: keep, rules: {required: true, min: 1, max: 10, reasons: {range: SEVERITY_RANGE}}}
       event_time_utc: {type: datetime(0), nullable: true, class: clinical, action: keep}
       event_time_local: {type: datetime(0), nullable: true, class: clinical, action: keep}
-      iana_time_zone: {type: string(40), nullable: true, class: clinical, action: keep, rules: {required: true}}
+      iana_time_zone: {type: string(40), nullable: true, class: clinical, action: keep, rules: {required: true, reasons: {required: TIMEZONE_MISSING}}}
       reported_by: {type: string(10), nullable: true, class: clinical, action: keep}
       patient_note: {type: unicode_string(400), nullable: true, class: free_text, action: encrypt}
       status: {type: string(12), nullable: true, class: clinical, action: keep}

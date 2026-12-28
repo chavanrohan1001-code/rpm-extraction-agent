@@ -5,7 +5,7 @@ import pytest
 
 from agent.config.loader import ClassificationConfig, Config, _table_order
 from agent.core.errors import ConnectorError
-from agent.core.interfaces import Column, TableSchema
+from agent.core.interfaces import Column, Reason, TableSchema
 from agent.core.schema import (RunContext, SchemaReadError, Status, check_schema, recheck_schema)
 
 PASSED, FAILED, BLOCKED = Status.PASSED, Status.FAILED, Status.BLOCKED
@@ -47,6 +47,7 @@ def config():
                       "action": "keep"} for name, c in GOOD.columns.items()}
     classification = ClassificationConfig.model_validate({
         "version": 7, "on_unknown_column": "fail_table", "logical_delete_column": "isDeleted",
+        "reason_order": list(Reason),
         "tables": {name: {"mode": "full", "key": GOOD.key, "depends_on": depends_on,
                           "columns": columns} for name, depends_on in DEPENDS_ON.items()}})
     return Config(None, classification, _table_order(classification.tables), "abc")

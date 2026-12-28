@@ -11,8 +11,10 @@ Build one feature (F-01 to F-13) at a time. Each is specified in `docs/NN_name.m
 the feature number (`docs/02_source_connector.md` is F-02), with its decisions and error codes.
 `docs/spec.md` is the index: feature status, shared decisions and work left for later features.
 F-01 and F-13 have no file of their own: they are partly specified in sections 11 and 12 of
-`docs/03_schema_check_setup.md`.
+`docs/03_schema_check_setup.md` and sections 4 and 10 of `docs/04_data_extraction.md`, and
+section 3 of `docs/05_data_validation_quarantine.md`.
 If a feature has no document, stop and ask for one. Do not infer requirements from the stubs.
+`docs/feature-briefs.md` is empty and specifies nothing.
 
 ## Rules
 - Synthetic data only.
@@ -29,6 +31,7 @@ If a feature has no document, stop and ask for one. Do not infer requirements fr
 
 ## Commands
 Requires Python 3.11 or later. Use `.venv312`; `.venv` is Python 3.10 and too old.
+Activate it, or call `.venv312\Scripts\python.exe -m pytest` directly.
 
     pip install -e ".[dev]"
     pytest
@@ -55,8 +58,8 @@ Search for the feature number to find where its code goes.
 
 - `agent/core/schedule.py` runs all tables: window, dependencies, concurrency, alerts and exit code.
   `agent/core/pipeline.py` extracts one table in units. Both see only the protocols in
-  `core/interfaces.py`. `Output`, `StateStore` and `PatientTokens` exist only as fakes in
-  `tests/fakes.py` until F-09, F-11 and F-06, so nothing calls `run_extraction()` yet.
+  `core/interfaces.py`. `Output`, `StateStore`, `PatientTokens` and `IdentityRegistry` exist only
+  as fakes in `tests/fakes.py` until F-09, F-11, F-06 and F-07, so nothing calls `run_extraction()` yet.
   `agent/cli.py` is the only place concrete classes are wired together.
 - `config/source.yaml` describes the connection and extraction settings.
   `config/classification.yaml` drives behaviour per table: `mode` (`full` or
@@ -73,7 +76,22 @@ Search for the feature number to find where its code goes.
   checkpoint moves only to the target fixed by the first unit. Rows can be read twice, so
   loading must be by key and change version.
 - A unit is committed, then its quarantine is saved, then its progress. Keep that order.
+- A `full` table is one unit in one snapshot. Its valid rows are published together or not at
+  all, and rejected rows are quarantined. It has no checkpoint, change versions or retry.
+- `_validate` in `pipeline.py` checks every row before staging: types, then YAML rules
+  (`core/validate.py`), then lookups for holds, tokens, references and EHR-IDs. `reason_order` in the
+  YAML picks the one `Reason` a record gets. EHR-IDs are registered last. Encryption and the leak
+  scan (F-07, F-08) must also run before `Output` writes any file.
+- `QuarantineRecord` is keyed by table and key and holds the latest rejected version, never the EHR-ID
+  or row values. Its reason decides when it is retried (`_due`). An open record of the patient
+  table is the hold on that patient; do not add a second list.
+- A rejected row with `isDeleted = true` is still committed as a deletion record without its row
+  (`is_deletion_record`), so that an earlier version does not stay active.
+- A rule the engine cannot apply must be refused by the loader, never skipped. A new `Reason` goes in
+  `core/interfaces.py`, `reason_order` in the YAML and, if a rule may give it, `_RULE_REASONS`.
 - Unknown exceptions become a bare code (`_guarded`), because their text can hold row values.
+- A new extraction error code also needs alert text in `_TEXT` and, if it should not exit 1,
+  a place in `_COMMIT_CODES` or `_SOURCE_CODES` (`agent/core/schedule.py`).
 - Extract only tables that are `PASSED`. `recheck_schema()` runs before every commit.
 - `describe_schema()` returns all non-system tables, including unconfigured ones, and leaves out
   missing tables. Reads select only the columns listed in the YAML.
@@ -86,6 +104,9 @@ Search for the feature number to find where its code goes.
   `__context__`. `ConfigError` follows the same rule: name fields and tables, never values.
 - Connectors are not thread-safe: use one per worker.
 - `KeyWrapper` deliberately has no unwrap, so the agent cannot decrypt its own output. Do not add one.
+- Test the engine through the `world` and `make_world` fixtures (`tests/conftest.py`), which run
+  `run_extraction()` on the in-memory services in `tests/fakes.py`. A changed protocol in
+  `core/interfaces.py` needs its fake changed too.
 - `tests/test_architecture.py` enforces the core import rule by searching file text,
   so a banned string fails even in a comment. It checks only a few strings; the rule is broader.
 - `agent/state/` is source code (run ledger). `state/` and `staging/` at the repo root
