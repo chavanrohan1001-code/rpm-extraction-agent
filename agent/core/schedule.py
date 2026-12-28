@@ -1,4 +1,4 @@
-"""F-04: runs every table inside the window, in dependency order and up to max_parallel at once."""
+"""F-04, F-05: runs every table in the window, in dependency order, up to max_parallel at once."""
 import time as clock
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -9,7 +9,8 @@ from zoneinfo import ZoneInfo
 
 from agent.config.loader import Config, WindowConfig
 from agent.core.errors import ConnectorError
-from agent.core.interfaces import Connector, Output, PatientTokens, StateStore
+from agent.core.interfaces import (Connector, IdentityRegistry, Output, PatientTokens,
+                                   StateStore)
 from agent.core.pipeline import Services, TableResult, TableStatus, extract_table
 from agent.core.schema import Alert, RunContext, SchemaReadError, Status, check_schema
 
@@ -53,6 +54,18 @@ _TEXT = {
         "Check the state store. Do not delete it."),
     "TOKEN_LOOKUP_FAILED": (
         "Patient tokens could not be looked up.", "Check the token service and run again."),
+    "VALIDATION_ENGINE_ERROR": (
+        "The rows could not be validated. None of them was accepted.",
+        "Report the fault. The rows are read again in the next run."),
+    "IDENTITY_CHECK_FAILED": (
+        "EHR-ID uniqueness could not be checked. No patient was accepted without it.",
+        "Check the identity registry and its key, then run again."),
+    "RECORDS_QUARANTINED": (
+        "Records were rejected and are in quarantine.",
+        "Correct them in the source. The new version is then checked."),
+    "RETENTION_REVIEW_REQUIRED": (
+        "Records have been in quarantine for longer than the review period.",
+        "Review them. Nothing is deleted automatically."),
     "QUARANTINE_LIMIT_EXCEEDED": (
         "Records reached the token retry limit. They are still in quarantine.",
         "Find out why their patients have no token."),
@@ -88,6 +101,7 @@ class Window:
 
 def run_extraction(config: Config, connect: Callable[[], AbstractContextManager[Connector]],
                    output: Output, state: StateStore, tokens: PatientTokens,
+                   identities: IdentityRegistry,
                    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
                    sleep: Callable[[float], None] = clock.sleep) -> RunReport:
     """Extract every table that is ready. `connect` must return a new connector each time."""
@@ -107,7 +121,7 @@ def run_extraction(config: Config, connect: Callable[[], AbstractContextManager[
         return _report(run, {name: TableResult(FAILED, code, failure.connector_code)
                              for name in names}, [failure], now)
 
-    services = Services(config, run, schema, output, state, tokens,
+    services = Services(config, run, schema, output, state, tokens, identities,
                         lambda: window.is_open(now()), now, sleep)
     # F-03 has already raised the alerts for these tables.
     results = {name: TableResult(FAILED if status is Status.FAILED else BLOCKED)
@@ -134,6 +148,7 @@ def run_extraction(config: Config, connect: Callable[[], AbstractContextManager[
     alerts = list(schema.alerts)
     alerts += [_alert(run, name, results[name], now()) for name in names
                if name not in known and results[name].code]
+    alerts += [alert for name in names for alert in _notices(run, name, results[name], now())]
     return _report(run, {name: results[name] for name in names}, alerts, now)
 
 
@@ -178,6 +193,16 @@ def _alert(run: RunContext, name: str, result: TableResult, at: datetime) -> Ale
                  change_version=result.checkpoint_version, retry_count=result.retries,
                  recovery_status="RESUMES_NEXT_WINDOW" if planned else "ACTION_REQUIRED",
                  raised_at=at.isoformat())
+
+
+def _notices(run: RunContext, name: str, result: TableResult, at: datetime) -> list[Alert]:
+    """Quarantine alerts. They do not make the table fail."""
+    overdue = {"records": result.review_due} if result.review_due else {}
+    found = {"RECORDS_QUARANTINED": dict(result.newly_quarantined),
+             "RETENTION_REVIEW_REQUIRED": overdue}
+    return [Alert(code, "MEDIUM", _TEXT[code][0], run.execution_id, run.config_version,
+                  _TEXT[code][1], name, raised_at=at.isoformat(), counts=counts)
+            for code, counts in found.items() if counts]
 
 
 def _report(run: RunContext, results: Mapping[str, TableResult], alerts: list[Alert],

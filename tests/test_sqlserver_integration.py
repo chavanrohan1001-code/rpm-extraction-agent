@@ -176,7 +176,7 @@ def test_pipeline_extracts_from_sql_server(settings, admin):
         committed.clear()
         report = run_extraction(
             config, lambda: SqlServerConnector(settings, {"reading": columns}, connect_as_reader),
-            output, state, fakes.Tokens(), clock.now)
+            output, state, fakes.Tokens(), fakes.Identities(), clock.now)
         assert report.exit_code == 0
         return [(r.source_operation, r.record_key["reading_no"], r.is_deleted) for r in committed]
 

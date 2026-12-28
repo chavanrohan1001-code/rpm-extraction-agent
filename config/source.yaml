@@ -20,4 +20,6 @@ extraction:
   token_retry:                     # records whose patient has no token yet
     max_attempts: 5
     retry_after_minutes: 30
+quarantine:
+  review_after_days: 90            # open records are flagged for review, never deleted
 staging_path: ./staging

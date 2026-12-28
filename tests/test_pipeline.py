@@ -439,7 +439,8 @@ def test_fr13_later_change_closes_or_keeps_the_record(held):
     original = quarantined(held)
     held.source.put("visit", 30, note="again")
     held.run()
-    assert quarantined(held) == original
+    assert quarantined(held).change_version == held.source.version > original.change_version
+    assert quarantined(held).first_failed_at == original.first_failed_at
     held.source.put("visit", 30, person=1)
     held.run()
     assert quarantined(held).status == "RESOLVED"

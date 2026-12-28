@@ -5,6 +5,7 @@ import yaml
 
 from agent.config.loader import load_config
 from agent.core.errors import ConfigError
+from agent.core.interfaces import Reason
 
 REAL = Path(__file__).parents[1] / "config"
 
@@ -27,7 +28,8 @@ def table(*depends_on, columns=None, **changes):
 def patient(**changes):
     return table(mode="change_tracking", columns={
         "id": column(action="patient_key"),
-        "ehr_id": column(type="string(20)", action="tokenise")}, **changes)
+        "ehr_id": column(type="string(20)", action="tokenise",
+                         rules={"required": True, "unique": True})}, **changes)
 
 
 def visit(*depends_on, **changes):
@@ -41,7 +43,8 @@ def load(tmp_path):
 
     def load(tables, **changes):
         content = {"version": 3, "on_unknown_column": "fail_table",
-                   "logical_delete_column": "isDeleted", "tables": tables, **changes}
+                   "logical_delete_column": "isDeleted",
+                   "reason_order": [str(reason) for reason in Reason], "tables": tables, **changes}
         (tmp_path / "classification.yaml").write_text(yaml.safe_dump(content), encoding="utf-8")
         return load_config(tmp_path)
     load.dir = tmp_path
@@ -191,6 +194,97 @@ def test_patient_table_is_found_by_its_token_column(load):
 ])
 def test_patient_references_are_checked(load, tables, message):
     assert message in str(error_from(load, tables))
+
+
+# Column rules (F-05)
+
+REASONS = [str(reason) for reason in Reason]
+
+
+def test_project_rules_are_the_approved_ones():
+    tables = load_config(REAL).classification.tables
+    rules = tables["symptom_observation"].columns["severity"].rules
+    assert (rules.min, rules.max, rules.reasons["range"]) == (1, 10, Reason.SEVERITY_RANGE)
+    references = {(name, column): spec.rules.references for name, table in tables.items()
+                  for column, spec in table.columns.items() if spec.rules.references}
+    assert references == {("patient_provider_assignment", "provider_id"): "provider",
+                          ("device_assignment", "device_id"): "wearable_device",
+                          ("symptom_observation", "symptom_id"): "symptom_definition"}
+    for name in ("patient_provider_assignment", "device_assignment"):
+        assert tables[name].columns["patient_id"].rules.required
+
+
+@pytest.mark.parametrize("order", [
+    REASONS[1:], REASONS + REASONS[:1], REASONS[1:] + REASONS[1:2], REASONS[1:] + ["OTHER"], []])
+def test_ac01_reason_order_must_be_complete(load, order):
+    assert error_from(load, {"a": table()}, reason_order=order).code == "CONFIG_INVALID"
+
+
+def test_reason_order_may_be_changed(load):
+    order = load({"a": table()}, reason_order=REASONS[::-1]).classification.reason_order
+    assert order[0] is Reason.LEAK_SCAN_HIT
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"rules": {"regex": "a"}}, "regex needs a text column"),
+    ({"type": "string(5)", "rules": {"min": 1}}, "min and max need a numeric column"),
+    ({"type": "date", "rules": {"max": 1}}, "min and max need a numeric column"),
+    ({"rules": {"min": 2, "max": 1}}, "min is above max"),
+    ({"rules": {"unique": True}}, "unique is supported only"),
+    ({"rules": {"reasons": {"required": "EHR_MISSING"}}}, "a rule that is not set"),
+    ({"rules": {"min": 1, "reasons": {"regex": "EHR_FORMAT"}}}, "a rule that is not set"),
+    ({"rules": {"required": True, "reasons": {"required": "PATIENT_HELD"}}}, "not a reason"),
+    ({"rules": {"required": True, "reasons": {"required": "OTHER"}}}, "enum"),
+    ({"rules": {"required": True, "reasons": {"unique": "EHR_DUPLICATE"}}}, "literal_error"),
+])
+def test_ac01_rule_that_cannot_be_applied_is_refused(load, change, message):
+    error = error_from(load, {"a": table(columns={"id": column(), "x": column(**change)})})
+    assert error.code == "CONFIG_INVALID" and message in str(error)
+
+
+@pytest.mark.parametrize("rules", [{}, {"required": True}, {"unique": True}])
+def test_token_column_must_be_required_and_unique(load, rules):
+    people = patient()
+    people["columns"]["ehr_id"]["rules"] = rules
+    assert "must be required and unique" in str(error_from(load, {"people": people}))
+
+
+def test_patient_table_must_be_keyed_by_patient(load):
+    assert "key of the patient table" in str(error_from(load, {"p": patient(key=["ehr_id"])}))
+
+
+def referring(*depends_on, kind="integer"):
+    return table(*depends_on, columns={
+        "id": column(), "ref": column(type=kind, rules={"references": "parent"})})
+
+
+@pytest.mark.parametrize("tables, message", [
+    ({"a": referring()}, "a.ref: must depend"),
+    ({"a": referring(), "parent": table()}, "a.ref: must depend"),
+    ({"a": referring("parent", kind="long"), "parent": table()}, "a.ref: its type differs"),
+    ({"a": referring("parent"), "parent": table(
+        key=["id", "n"], columns={"id": column(), "n": column()})}, "references a composite"),
+])
+def test_reference_must_be_checkable(load, tables, message):
+    assert message in str(error_from(load, tables))
+
+
+def test_referenced_tables_are_known(load):
+    found = load({"a": referring("parent"), "parent": table()}).classification
+    assert found.referenced_tables == {"parent"}
+
+
+@pytest.mark.parametrize("name", ["gone", "id"])
+def test_event_time_must_be_a_listed_time(load, name):
+    assert "event_time" in str(error_from(load, {"a": table(event_time=name)}))
+
+
+@pytest.mark.parametrize("days", [0, "90", None])
+def test_review_age_must_be_a_positive_number(load, days):
+    source = yaml.safe_load((REAL / "source.yaml").read_text(encoding="utf-8"))
+    source["quarantine"]["review_after_days"] = days
+    (load.dir / "source.yaml").write_text(yaml.safe_dump(source), encoding="utf-8")
+    assert error_from(load, {"a": table()}).code == "CONFIG_INVALID"
 
 
 # Dependencies

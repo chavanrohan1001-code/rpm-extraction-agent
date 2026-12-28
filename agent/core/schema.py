@@ -85,11 +85,13 @@ class Alert:
     retry_count: int | None = None
     recovery_status: str | None = None
     raised_at: str | None = None
+    counts: Mapping[str, int] | None = None     # quarantined records only (F-05)
 
     def to_dict(self) -> dict[str, Any]:
         """Fields that do not apply are left out."""
         values = {field.name: getattr(self, field.name) for field in fields(self)}
-        return {name: list(value) if isinstance(value, tuple) else value
+        return {name: list(value) if isinstance(value, tuple)
+                else dict(value) if isinstance(value, Mapping) else value
                 for name, value in values.items() if value is not None}
 
 

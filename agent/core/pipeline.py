@@ -1,25 +1,30 @@
-"""F-04: extracts one table through interfaces only.
+"""F-04, F-05: extracts and validates one table through interfaces only.
 
-A unit is read in one snapshot and then staged, validated, committed and recorded, in that
-order. A crash at any point leaves the unit to be repeated, never skipped.
+A unit is read in one snapshot, and its rows are checked. What passes is staged and
+committed, then what was rejected is saved, then progress. A crash at any
+point leaves the unit to be repeated, never skipped.
 """
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any, TypeVar
 
 from agent.config.loader import Config
 from agent.core.errors import ConnectorError, ExtractionError
-from agent.core.interfaces import (Change, Connector, ExtractedRecord, ExtractionAudit, Output,
-                                   Pass, PatientTokens, QuarantineRecord, Row, StateStore,
-                                   TableState, Tracking, Unit)
+from agent.core.interfaces import (Change, Connector, ExtractedRecord, ExtractionAudit,
+                                   IdentityRegistry, Output, Pass, PatientTokens,
+                                   QuarantineRecord, Reason, Row, StateStore, TableState,
+                                   Tracking, Unit, ValidationAttempt)
 from agent.core.schema import RunContext, SchemaReport, Status, recheck_schema
+from agent.core.validate import broken_rules, first, has_type, unusable
 
 T = TypeVar("T")
+Rejected = tuple[ExtractedRecord, Reason]
+Passed = tuple[tuple[Any, ...], int | None, bool]    # key values, version, physically deleted
 ATTEMPTS = 3
 BACKOFF_SECONDS = 2.0
 _OPERATIONS = {"I": "INSERT", "U": "UPDATE", "D": "DELETE"}
@@ -41,6 +46,7 @@ class Services:
     output: Output
     state: StateStore
     tokens: PatientTokens
+    identities: IdentityRegistry
     window_open: Callable[[], bool]
     now: Callable[[], datetime]            # with a time zone
     sleep: Callable[[float], None]
@@ -58,6 +64,8 @@ class TableResult:
     source_version: int | None = None
     oldest_version: int | None = None      # the checkpoint expires when this passes it
     audit: ExtractionAudit | None = None
+    newly_quarantined: Mapping[str, int] = field(default_factory=dict)      # by reason
+    review_due: int = 0                    # records that reached the review age in this run
 
 
 def extract_table(services: Services, connector: Connector, table: str) -> TableResult:
@@ -84,7 +92,8 @@ def extract_table(services: Services, connector: Connector, table: str) -> Table
     seen = work.tracking
     return TableResult(status, code, cause, work.retries, work.token_retries,
                        work.checkpoint_version, seen and seen.version,
-                       seen and seen.oldest_version, audit)
+                       seen and seen.oldest_version, audit,
+                       dict(work.newly_quarantined), work.review_due)
 
 
 class _TableWork:
@@ -100,8 +109,12 @@ class _TableWork:
         # To cover staging and commit too, check the time in _write.
         self._max_seconds = settings.max_batch_duration_minutes * 60
         self._token_retry = settings.token_retry
+        self._is_referenced = table in services.config.classification.referenced_tables
         self._quarantine: dict[tuple[Any, ...], QuarantineRecord] = {}
         self.counts: Counter[str] = Counter()
+        self.rejected: Counter[str] = Counter()            # by reason
+        self.newly_quarantined: Counter[str] = Counter()   # without versions already held
+        self.review_due = 0
         self.retries = self.token_retries = 0
         self.limit_exceeded = False
         self.tracking: Tracking | None = None
@@ -112,17 +125,23 @@ class _TableWork:
 
     def run(self) -> bool:
         """Return False if the window closed before the work was finished."""
-        if self._config.mode == "full":
-            return self._full()
         self._quarantine = {
             self._identity(record.key): record
             for record in self._state(lambda: list(self._services.state.quarantine(self._table)))}
+        finished = self._full() if self._config.mode == "full" else self._tracked()
+        if finished:
+            self._flag_for_review()
+        return finished
+
+    def _tracked(self) -> bool:
         state = self._state(lambda: self._services.state.load(self._table))
         if state is not None and state.checkpoint is not None:
             self.checkpoint_version = self._connector.version_of(state.checkpoint)
         if state is None:
             if not self._services.window_open():
                 return False
+            if self._is_referenced:
+                self._state(lambda: self._services.state.replace_accepted(self._table, ()))
             # Saved before any row is read, so later changes are not missed.
             start = self._attempt(self._where_now).position
             state = self._save(None, TableState(None, Pass("initial", start, start)))
@@ -142,7 +161,8 @@ class _TableWork:
             run.execution_id, run.config_version, self._table, self._config.mode, status.value,
             code, self.checkpoint_moved, self.starting_version, self.ending_version,
             counts["records"], counts["INSERT"], counts["UPDATE"], counts["DELETE"],
-            counts["logical"], counts["quarantined"], started_at, self._services.now())
+            counts["logical"], self.rejected.total(), dict(self.rejected),
+            counts["released"], counts["deletion_records"], started_at, self._services.now())
 
     # Full tables
 
@@ -151,26 +171,38 @@ class _TableWork:
             return False
         failure = None
         try:
-            self._attempt(self._full_unit)
+            keys, rejected = self._attempt(self._full_unit)
         except (ExtractionError, ConnectorError) as error:
             failure = getattr(error, "cause", None) or error.code
         except Exception:
             failure = "UNEXPECTED_ERROR"
         if failure:
             raise ExtractionError("FULL_EXTRACTION_FAILED", self._table, cause=failure)
+        # Outside the handler above: the table is published, whatever happens to this.
+        self.rejected.update(reason.value for _, reason in rejected)
+        if self._is_referenced:
+            self._state(lambda: self._services.state.replace_accepted(
+                self._table, [identity[0] for identity in keys]))
+        bad = {self._identity(record.record_key) for record, _ in rejected}
+        self._settle([(identity, None, identity not in keys)
+                      for identity in self._quarantine if identity not in bad], rejected)
         return True
 
-    def _full_unit(self) -> None:
-        """Every page comes from one snapshot, so the table is published whole or not at all."""
+    def _full_unit(self) -> tuple[set[tuple[Any, ...]], list[Rejected]]:
+        """Every page comes from one snapshot. The valid rows are published together or not at
+        all. Returns their keys, and the rejected rows."""
         unit, counts, after_key = self._unit(), Counter(), None
+        accepted, rejected = set(), []
         try:
             with self._connector.snapshot(self._max_seconds) as snapshot:
                 while True:
                     rows = snapshot.rows(self._table, after_key, self._limit)
                     keys = [self._key(row) for row in rows]
                     self._check_page(keys, after_key)
-                    records = [self._record(None, None, key, row)
-                               for key, row in zip(keys, rows)]
+                    records, refused = self._validate([self._record(None, None, key, row)
+                                                       for key, row in zip(keys, rows)])
+                    accepted.update(self._identity(record.record_key) for record in records)
+                    rejected += refused
                     self._stage(unit, records)
                     counts += _count(records)
                     if len(rows) < self._limit:
@@ -181,6 +213,7 @@ class _TableWork:
             self._discard(unit)
             raise
         self.counts += counts
+        return accepted, rejected
 
     # Change-tracked tables
 
@@ -196,8 +229,10 @@ class _TableWork:
         while True:
             if not self._services.window_open():
                 return None
-            work, records, held, last = self._attempt(lambda: self._change_unit(work))
-            self._save_quarantine(records, held)
+            work, records, rejected, last = self._attempt(lambda: self._change_unit(work))
+            self.rejected.update(reason.value for _, reason in rejected)
+            self._save_accepted(records)
+            self._settle(self._passed(records), rejected)
             if last:
                 state = self._save(state, TableState(work.target))
                 self.checkpoint_moved = True
@@ -207,7 +242,7 @@ class _TableWork:
             state = self._save(state, TableState(state.checkpoint, work))
 
     def _change_unit(self, work: Pass) -> tuple[Pass, list[ExtractedRecord],
-                                                list[ExtractedRecord], bool]:
+                                                list[Rejected], bool]:
         table, start = self._table, work.start
         with self._connector.snapshot(self._max_seconds) as snapshot:
             snapshot.require_valid(table, start)
@@ -223,96 +258,240 @@ class _TableWork:
                          snapshot.changes(table, start, work.after_key, self._limit)]
         keys = [record.record_key for record in found]
         self._check_page(keys, work.after_key)
-        records, held = self._separate(found)
-        self._write(records)
-        self.counts["quarantined"] += len(held)
+        records, rejected = self._validate(found)
+        # Without its row, so that an earlier version is no longer active and no value gets out.
+        self._write(records + [replace(record, row=None) for record, _ in rejected
+                               if record.is_deleted is True])
         return (replace(work, target=target, after_key=keys[-1] if keys else work.after_key),
-                records, held, len(found) < self._limit)
+                records, rejected, len(found) < self._limit)
+
+    # Validation
+
+    def _validate(self, found: Sequence[ExtractedRecord]) -> tuple[list[ExtractedRecord],
+                                                                   list[Rejected]]:
+        """Split into accepted and rejected records. Deletes have no row to check."""
+        rows = {n: record.row for n, record in enumerate(found) if record.row is not None}
+        reasons, broken = self._check("VALIDATION_ENGINE_ERROR", lambda: self._own_rules(rows))
+        usable = {n: rows[n] for n in broken}
+        for lookup in (self._patient_reasons, self._reference_reasons, self._identity_reasons):
+            for n, reason in lookup(usable):
+                broken[n].add(reason)
+        order = self._services.config.classification.reason_order
+        for n, codes in broken.items():
+            if codes:
+                reasons[n] = first(order, codes)
+        # Last, so that a patient rejected for another reason does not take an EHR-ID.
+        reasons.update(self._register({n: row for n, row in usable.items() if n not in reasons}))
+        return ([record for n, record in enumerate(found) if n not in reasons],
+                [(record, reasons[n]) for n, record in enumerate(found) if n in reasons])
+
+    def _own_rules(self, rows: Mapping[int, Row]) -> tuple[dict[int, Reason],
+                                                           dict[int, set[Reason]]]:
+        """The reasons of rows with unusable values, and the rules each other row breaks."""
+        reasons, broken = {}, {}
+        for n, row in rows.items():
+            reason = unusable(self._config, row)
+            if reason:
+                reasons[n] = reason
+            else:
+                broken[n] = broken_rules(self._config, row)
+        return reasons, broken
+
+    def _patient_reasons(self, rows: Mapping[int, Row]) -> list[tuple[int, Reason]]:
+        column = self._config.patient_key
+        if column is None or self._config.holds_patients:
+            return []
+        # An empty reference names no patient, so it is left to the column rules.
+        patients = {row[column] for row in rows.values() if row[column] is not None}
+        held = self._held(patients)
+        missing = patients - held
+        if missing:
+            missing -= set(self._check("TOKEN_LOOKUP_FAILED",
+                                       lambda: self._services.tokens.existing(set(missing))))
+        return ([(n, Reason.PATIENT_HELD) for n, row in rows.items() if row[column] in held]
+                + [(n, Reason.TOKEN_MISSING) for n, row in rows.items() if row[column] in missing])
+
+    def _held(self, patients: set[Any]) -> set[Any]:
+        table = self._services.config.classification.patient_table
+        return set(self._state(lambda: self._services.state.held_patients(table, patients))
+                   ) if patients else set()
+
+    def _reference_reasons(self, rows: Mapping[int, Row]) -> list[tuple[int, Reason]]:
+        found = []
+        for name, column in self._config.columns.items():
+            parent = column.rules.references
+            keys = {row[name] for row in rows.values() if row[name] is not None}
+            if parent is None or not keys:
+                continue
+            missing = keys - set(self._state(
+                lambda: self._services.state.accepted(parent, keys)))
+            found += [(n, Reason.REFERENCE_NOT_FOUND) for n, row in rows.items()
+                      if row[name] in missing]
+        return found
+
+    def _identity_reasons(self, rows: Mapping[int, Row]) -> list[tuple[int, Reason]]:
+        ehr = self._config.ehr_column
+        present = {n: row for n, row in rows.items() if ehr and row[ehr] and row[ehr].strip()}
+        return self._identities(present, self._services.identities.check)
+
+    def _register(self, rows: Mapping[int, Row]) -> list[tuple[int, Reason]]:
+        return self._identities(rows, self._services.identities.register)
+
+    def _identities(self, rows: Mapping[int, Row],
+                    ask: Callable[[Mapping[Any, str]], Mapping[Any, Reason]]
+                    ) -> list[tuple[int, Reason]]:
+        ehr, patient = self._config.ehr_column, self._config.patient_key
+        if ehr is None or not rows:
+            return []
+        conflicts = self._check("IDENTITY_CHECK_FAILED", lambda: dict(
+            ask({row[patient]: row[ehr] for row in rows.values()})))
+        return [(n, conflicts[row[patient]]) for n, row in rows.items()
+                if row[patient] in conflicts]
 
     # Quarantine
 
-    def _separate(self, found: Sequence[ExtractedRecord]) -> tuple[list[ExtractedRecord],
-                                                                   list[ExtractedRecord]]:
-        """Split off the records whose patient has no token. Deletes have no row to protect."""
-        column = self._config.patient_key
-        if column is None or self._config.holds_patients:
-            return list(found), []
-        # An empty reference names no patient, so it is left to the column rules (F-05).
-        patients = {record.row[column] for record in found
-                    if record.row is not None and record.row[column] is not None}
-        known = set(_guarded("TOKEN_LOOKUP_FAILED", self._table,
-                             lambda: self._services.tokens.existing(patients))
-                    ) if patients else set()
-        records, held = [], []
-        for record in found:
-            missing = record.row is not None and record.row[column] in patients - known
-            (held if missing else records).append(record)
-        return records, held
-
-    def _save_quarantine(self, records: Sequence[ExtractedRecord],
-                         held: Sequence[ExtractedRecord]) -> None:
-        """Runs after the commit and before progress is saved, so that no record is lost."""
-        changed = []
-        for record in held:
-            # A record already held keeps its original details.
-            if self._identity(record.record_key) not in self._quarantine:
-                changed.append(QuarantineRecord(
-                    self._table, record.record_key, record.change_version,
-                    record.source_operation, record.is_deleted, self._services.now(),
-                    self._services.run.execution_id))
-        for record in records:
+    def _settle(self, passed: Iterable[Passed], rejected: Sequence[Rejected],
+                retry: bool = False) -> None:
+        """Save what validation decided. Runs after the commit and before progress is saved, so
+        that no record is lost."""
+        changed, attempts = [], []
+        for record, reason in rejected:
             earlier = self._quarantine.get(self._identity(record.record_key))
-            if earlier:
-                changed.append(replace(earlier, status="RESOLVED"))
-        self._update_quarantine(changed)
+            if earlier and _is_older(record.change_version, earlier.change_version):
+                continue
+            entry = self._entry(record, reason, earlier, retry)
+            if not earlier or earlier.change_version != record.change_version:
+                self.newly_quarantined[reason.value] += 1
+            changed.append(entry)
+            attempts.append(self._attempted(entry, reason.value))
+        for identity, version, deleted in passed:
+            earlier = self._quarantine.get(identity)
+            if not earlier or _is_older(version, earlier.change_version):
+                continue
+            # Deleting a held patient does not settle why the patient was held.
+            stays = deleted and self._config.holds_patients
+            run = self._services.run
+            entry = replace(
+                earlier, last_validated_at=self._services.now(), last_execution_id=run.execution_id,
+                config_version=run.config_version, config_sha256=run.config_sha256,
+                last_retry_at=self._services.now() if retry else earlier.last_retry_at,
+                status=earlier.status if stays else "RESOLVED")
+            changed.append(entry)
+            attempts.append(replace(self._attempted(entry, "DELETED" if deleted else "ACCEPTED"),
+                                    change_version=version))
+            self.counts["released"] += not deleted
+        self._update_quarantine(changed, attempts)
 
-    def _update_quarantine(self, changed: Sequence[QuarantineRecord]) -> None:
+    def _entry(self, record: ExtractedRecord, reason: Reason, earlier: QuarantineRecord | None,
+               retry: bool) -> QuarantineRecord:
+        run, now = self._services.run, self._services.now()
+        same = earlier is not None and earlier.reason is reason
+        count = earlier.retry_count if same else 0
+        status = earlier.status if same else "OPEN"
+        if retry and same and reason is Reason.TOKEN_MISSING:
+            count += 1
+            if count >= self._token_retry.max_attempts:
+                status, self.limit_exceeded = "LIMIT_EXCEEDED", True
+        return QuarantineRecord(
+            self._services.config.source.source_id, self._table, record.record_key,
+            self._patient_of(record), reason, record.change_version, record.source_operation,
+            record.is_deleted if isinstance(record.is_deleted, bool) else None,
+            earlier.first_failed_at if earlier else now, now, run.execution_id,
+            run.config_version, run.config_sha256,
+            now if retry else earlier.last_retry_at if same else None, count,
+            earlier.review_due if earlier else False, status)
+
+    def _patient_of(self, record: ExtractedRecord) -> Any:
+        """The patient a row names, unless the value is not a usable one."""
+        column = self._config.patient_key
+        value = record.row[column] if column else None
+        return value if value is not None and has_type(self._config.columns[column].type,
+                                                       value) else None
+
+    def _attempted(self, entry: QuarantineRecord, outcome: str) -> ValidationAttempt:
+        return ValidationAttempt(entry.source_id, entry.table, entry.key, entry.change_version,
+                                 outcome, entry.last_validated_at, entry.last_execution_id,
+                                 entry.config_version)
+
+    def _update_quarantine(self, changed: Sequence[QuarantineRecord],
+                           attempts: Sequence[ValidationAttempt]) -> None:
         if not changed:
             return
-        self._state(lambda: self._services.state.save_quarantine(changed))
+        self._state(lambda: self._services.state.save_quarantine(changed, attempts))
         for record in changed:
             self._quarantine[self._identity(record.key)] = record
             if record.status == "RESOLVED":
                 del self._quarantine[self._identity(record.key)]
 
+    def _save_accepted(self, records: Sequence[ExtractedRecord]) -> None:
+        """Keep the keys that rows of other tables may refer to."""
+        if not records or not self._is_referenced:
+            return
+        added = [record.record_key[self._config.key[0]] for record in records
+                 if record.source_operation != "DELETE"]
+        removed = [record.record_key[self._config.key[0]] for record in records
+                   if record.source_operation == "DELETE"]
+        self._state(lambda: self._services.state.update_accepted(self._table, added, removed))
+
     def _retry_quarantined(self) -> bool:
-        run, now = self._services.run.execution_id, self._services.now()
-        wait = timedelta(minutes=self._token_retry.retry_after_minutes)
-        # The run differs, so patients have been synchronised since the last attempt.
-        due = [record for record in self._quarantine.values()
-               if record.status == "OPEN" and record.last_execution_id != run
-               and now - (record.last_retry_at or record.first_failed_at) >= wait]
-        for first in range(0, len(due), self._limit):
+        due = self._due()
+        for start in range(0, len(due), self._limit):
             if not self._services.window_open():
                 return False
-            batch = due[first:first + self._limit]
-            records, held = self._attempt(lambda: self._retry_unit(batch))
-            self.token_retries += len(batch)
-            still_held = {self._identity(record.record_key) for record in held}
-            changed = []
-            for record in batch:
-                attempt = replace(record, last_execution_id=run, last_retry_at=now,
-                                  retry_count=record.retry_count + 1)
-                if self._identity(record.key) not in still_held:
-                    attempt = replace(attempt, status="RESOLVED")
-                elif attempt.retry_count >= self._token_retry.max_attempts:
-                    attempt = replace(attempt, status="LIMIT_EXCEEDED")
-                    self.limit_exceeded = True
-                changed.append(attempt)
-            self._update_quarantine(changed)
+            batch = due[start:start + self._limit]
+            records, passed, rejected = self._attempt(lambda: self._retry_unit(batch))
+            self.token_retries += sum(r.reason is Reason.TOKEN_MISSING for r in batch)
+            self._save_accepted(records)
+            self._settle(passed, rejected, retry=True)
         return True
 
-    def _retry_unit(self, batch: Sequence[QuarantineRecord]) -> tuple[list[ExtractedRecord],
-                                                                      list[ExtractedRecord]]:
-        """Read the current rows, and keep the original change version and operation."""
+    def _due(self) -> list[QuarantineRecord]:
+        """Open records whose reason may have gone since the run that last tried them."""
+        run, now = self._services.run, self._services.now()
+        wait = timedelta(minutes=self._token_retry.retry_after_minutes)
+        waiting = [record for record in self._quarantine.values()
+                   if record.status == "OPEN" and record.last_execution_id != run.execution_id]
+        held = self._held({record.patient_id for record in waiting
+                           if record.reason is Reason.PATIENT_HELD})
+
+        def is_due(record: QuarantineRecord) -> bool:
+            if record.reason is Reason.TOKEN_MISSING:
+                return now - (record.last_retry_at or record.first_failed_at) >= wait
+            if record.reason is Reason.PATIENT_HELD:
+                return record.patient_id not in held
+            if record.reason is Reason.REFERENCE_NOT_FOUND:
+                return True
+            # A corrected row arrives as a change. Otherwise only new rules can help.
+            return record.config_sha256 != run.config_sha256
+        return sorted(filter(is_due, waiting), key=lambda record: self._identity(record.key))
+
+    def _retry_unit(self, batch: Sequence[QuarantineRecord]
+                    ) -> tuple[list[ExtractedRecord], list[Passed], list[Rejected]]:
+        """Read the current rows, and keep the version and operation that were rejected."""
         with self._connector.snapshot(self._max_seconds) as snapshot:
             rows = [snapshot.row(self._table, record.key) for record in batch]
         found = [self._record("DELETE" if row is None else record.source_operation,
                               record.change_version, record.key, row)
                  for record, row in zip(batch, rows)]
-        records, held = self._separate(found)
-        self._write(records)
-        return records, held
+        records, rejected = self._validate(found)
+        passed = self._passed(records)
+        if self._config.holds_patients:        # the change pass delivers the delete itself
+            records = [record for record in records if record.row is not None]
+        self._write(sorted(records, key=self._release_order))
+        return records, passed, rejected
+
+    def _release_order(self, record: ExtractedRecord) -> tuple[Any, ...]:
+        name = self._config.event_time
+        at = record.row[name] if name and record.row is not None else None
+        return (at is None, *([at] if at is not None else []), *self._identity(record.record_key))
+
+    def _flag_for_review(self) -> None:
+        now = self._services.now()
+        limit = timedelta(days=self._services.config.source.quarantine.review_after_days)
+        overdue = [replace(record, review_due=True) for record in self._quarantine.values()
+                   if not record.review_due and now - record.first_failed_at >= limit]
+        self._update_quarantine(overdue, [])
+        self.review_due = len(overdue)
 
     # Output
 
@@ -368,6 +547,9 @@ class _TableWork:
             self.retries += 1
             attempt += 1
 
+    def _check(self, code: str, work: Callable[[], T]) -> T:
+        return _guarded(code, self._table, work)
+
     def _state(self, work: Callable[[], T]) -> T:
         return _guarded("STATE_FAILED", self._table, work)
 
@@ -383,6 +565,10 @@ class _TableWork:
 
     def _identity(self, key: Row) -> tuple[Any, ...]:
         return tuple(key[name] for name in self._config.key)
+
+    def _passed(self, records: Sequence[ExtractedRecord]) -> list[Passed]:
+        return [(self._identity(record.record_key), record.change_version,
+                 record.source_operation == "DELETE") for record in records]
 
     def _check_page(self, keys: Sequence[Row], after_key: Row | None) -> None:
         """Order cannot be checked here, because the source decides how text sorts."""
@@ -415,10 +601,17 @@ def _lease(services: Services, table: str) -> Iterator[None]:
 
 
 def _count(records: Sequence[ExtractedRecord]) -> Counter[str]:
-    counts = Counter(record.source_operation for record in records if record.source_operation)
-    counts["records"] = len(records)
-    counts["logical"] = sum(record.is_deleted is True for record in records)
+    rows = [record for record in records if not record.is_deletion_record]
+    counts = Counter(record.source_operation for record in rows if record.source_operation)
+    counts["records"] = len(rows)
+    counts["deletion_records"] = len(records) - len(rows)
+    counts["logical"] = sum(record.is_deleted is True for record in rows)
     return counts
+
+
+def _is_older(version: int | None, other: int | None) -> bool:
+    """Rows of a full table have no version: each run reads the current ones."""
+    return version is not None and other is not None and version < other
 
 
 def _guarded(code: str, table: str, work: Callable[[], T]) -> T:

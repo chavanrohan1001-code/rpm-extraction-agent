@@ -1,7 +1,7 @@
 """F-01: load and validate source.yaml and classification.yaml (pydantic).
 
-Built so far: what F-03 and F-04 need. Column rules are checked for structure only; F-05
-applies them.
+Built so far: what F-03, F-04 and F-05 need. A rule that could not be applied is refused here,
+so that agent/core/validate.py never has to skip one.
 """
 import hashlib
 import re
@@ -18,6 +18,7 @@ from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, StrictBool, 
                       StrictInt, ValidationError, model_validator)
 
 from agent.core.errors import ConfigError
+from agent.core.interfaces import Reason
 
 # The general column types. Each connector maps its own types onto these.
 _COLUMN_TYPE = re.compile(
@@ -26,6 +27,12 @@ _COLUMN_TYPE = re.compile(
     r"|(unicode_)?string\((max|[1-9]\d*)\)"
     r"|fixed_(unicode_)?string\([1-9]\d*\)"
     r"|(time|datetime|datetime_offset)\(\d\)")
+_TEXT_TYPE = re.compile(r"(fixed_)?(unicode_)?string\(.+\)")
+_NUMERIC_TYPE = re.compile(r"tinyint|short|integer|long|float|double|decimal\(.+\)")
+_DATETIME_TYPE = re.compile(r"datetime(_offset)?\(.+\)")
+# The other reasons are set by the kind of check, and decide when a record is tried again.
+_RULE_REASONS = {Reason.EHR_MISSING, Reason.EHR_FORMAT, Reason.SEVERITY_RANGE,
+                 Reason.TIMEZONE_MISSING, Reason.VALIDATION_FAILED}
 
 
 def _column_type(value: str) -> str:
@@ -36,9 +43,15 @@ def _column_type(value: str) -> str:
 
 def _regex(value: str) -> str:
     try:
-        re.compile(value)
+        re.compile(value, re.ASCII)
     except re.error:
         raise ValueError("not a regular expression") from None
+    return value
+
+
+def _rule_reason(value: Reason) -> Reason:
+    if value not in _RULE_REASONS:
+        raise ValueError("not a reason that a rule can give")
     return value
 
 
@@ -81,6 +94,21 @@ class RulesConfig(_Model):
     regex: Annotated[str, AfterValidator(_regex)] | None = None
     min: StrictInt | StrictFloat | None = None
     max: StrictInt | StrictFloat | None = None
+    references: Name | None = None     # the table whose key this column holds
+    reasons: Annotated[
+        dict[Literal["required", "regex", "range"],
+             Annotated[Reason, AfterValidator(_rule_reason)]],
+        AfterValidator(MappingProxyType)] = Field(default_factory=lambda: MappingProxyType({}))
+
+    @model_validator(mode="after")
+    def _rules_are_usable(self) -> "RulesConfig":
+        if self.min is not None and self.max is not None and self.min > self.max:
+            raise ValueError("min is above max")
+        used = {"required": self.required, "regex": self.regex is not None,
+                "range": self.min is not None or self.max is not None}
+        if any(not used[rule] for rule in self.reasons):
+            raise ValueError("a reason is given for a rule that is not set")
+        return self
 
 
 class ColumnConfig(_Model):
@@ -89,13 +117,28 @@ class ColumnConfig(_Model):
     action: Literal["keep", "technical", "drop", "encrypt", "tokenise", "patient_key"]
     type: Annotated[str, AfterValidator(_column_type)]
     nullable: StrictBool
-    rules: RulesConfig = RulesConfig()
+    rules: RulesConfig = Field(default_factory=RulesConfig)
+
+    @model_validator(mode="after")
+    def _rules_fit_the_column(self) -> "ColumnConfig":
+        rules = self.rules
+        if rules.regex is not None and not _TEXT_TYPE.fullmatch(self.type):
+            raise ValueError("regex needs a text column")
+        if ((rules.min is not None or rules.max is not None)
+                and not _NUMERIC_TYPE.fullmatch(self.type)):
+            raise ValueError("min and max need a numeric column")
+        if self.action == "tokenise" and not (rules.required and rules.unique):
+            raise ValueError("a tokenise column must be required and unique")
+        if rules.unique and self.action != "tokenise":
+            raise ValueError("unique is supported only on the tokenise column")
+        return self
 
 
 class TableConfig(_Model):
     mode: Literal["full", "change_tracking"]
     key: Annotated[Names, Field(min_length=1)]
     depends_on: Names
+    event_time: Name | None = None     # orders released records; nothing else
     columns: Table[ColumnConfig]
 
     @model_validator(mode="after")
@@ -108,6 +151,16 @@ class TableConfig(_Model):
     def _patient_reference(self) -> "TableConfig":
         if len(self._with_action("patient_key")) > 1:
             raise ValueError("more than one patient_key column")
+        if self.holds_patients and self.key != (self.patient_key,):
+            raise ValueError("the key of the patient table must be its patient_key column")
+        return self
+
+    @model_validator(mode="after")
+    def _event_time_is_a_time(self) -> "TableConfig":
+        if self.event_time is not None:
+            column = self.columns.get(self.event_time)
+            if column is None or not _DATETIME_TYPE.fullmatch(column.type):
+                raise ValueError("event_time must be a listed datetime column")
         return self
 
     def _with_action(self, action: str) -> list[str]:
@@ -121,14 +174,44 @@ class TableConfig(_Model):
     @property
     def holds_patients(self) -> bool:
         """The patient table is the one whose EHR-ID is tokenised."""
-        return bool(self._with_action("tokenise"))
+        return self.ehr_column is not None
+
+    @property
+    def ehr_column(self) -> str | None:
+        """The column whose value is tokenised and must be unique."""
+        return next(iter(self._with_action("tokenise")), None)
 
 
 class ClassificationConfig(_Model):
     version: Positive
     on_unknown_column: Literal["fail_table"]
     logical_delete_column: Name
+    reason_order: tuple[Reason, ...]   # the first one that applies is the record's reason
     tables: Table[TableConfig]
+
+    @model_validator(mode="after")
+    def _reason_order_is_complete(self) -> "ClassificationConfig":
+        if len(self.reason_order) != len(Reason) or set(self.reason_order) != set(Reason):
+            raise ValueError("reason_order must list every reason once")
+        return self
+
+    @model_validator(mode="after")
+    def _references_can_be_checked(self) -> "ClassificationConfig":
+        for name, table in self.tables.items():
+            for column_name, column in table.columns.items():
+                parent = column.rules.references
+                if parent is None:
+                    continue
+                if parent not in self.tables or parent not in table.depends_on:
+                    raise ValueError(f"{name}.{column_name}: must depend on the table it "
+                                     "references")
+                key = self.tables[parent].key
+                if len(key) != 1:
+                    raise ValueError(f"{name}.{column_name}: references a composite key")
+                if self.tables[parent].columns[key[0]].type != column.type:
+                    raise ValueError(f"{name}.{column_name}: its type differs from the key it "
+                                     "references")
+        return self
 
     @model_validator(mode="after")
     def _logical_delete_is_listed(self) -> "ClassificationConfig":
@@ -153,6 +236,16 @@ class ClassificationConfig(_Model):
             if not table.holds_patients and patients[0] not in table.depends_on:
                 raise ValueError(f"{name}: must depend on {patients[0]}")
         return self
+
+    @property
+    def patient_table(self) -> str | None:
+        return next((name for name, table in self.tables.items() if table.holds_patients), None)
+
+    @property
+    def referenced_tables(self) -> frozenset[str]:
+        """The tables whose accepted keys must be recorded."""
+        return frozenset(column.rules.references for table in self.tables.values()
+                         for column in table.columns.values() if column.rules.references)
 
 
 class ConnectionConfig(_Model):
@@ -197,12 +290,17 @@ class ExtractionConfig(_Model):
     token_retry: TokenRetryConfig
 
 
+class QuarantineConfig(_Model):
+    review_after_days: Positive
+
+
 class SourceConfig(_Model):
     source_id: Name
     organisation_id: Name
     connector: Literal["sqlserver"]
     connection: ConnectionConfig
     extraction: ExtractionConfig
+    quarantine: QuarantineConfig
     staging_path: Name
 
 

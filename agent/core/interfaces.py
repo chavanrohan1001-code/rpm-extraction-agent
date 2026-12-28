@@ -2,10 +2,11 @@
 
 Row values and keys are left out of every repr, so that they cannot reach a log by accident.
 """
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import datetime
+from enum import StrEnum
 from typing import Any, Literal, Protocol
 
 Row = dict[str, Any]
@@ -23,6 +24,21 @@ class Column:
 class TableSchema:
     columns: dict[str, Column]     # by column name, in table order
     key: tuple[str, ...]           # key columns in key order; empty if there is no key
+
+
+class Reason(StrEnum):
+    """Why a record was rejected (F-05). The YAML decides which one applies first."""
+    EHR_MISSING = "EHR_MISSING"
+    EHR_FORMAT = "EHR_FORMAT"
+    EHR_DUPLICATE = "EHR_DUPLICATE"
+    IDENTITY_CONFLICT = "IDENTITY_CONFLICT"
+    PATIENT_HELD = "PATIENT_HELD"
+    TOKEN_MISSING = "TOKEN_MISSING"
+    SEVERITY_RANGE = "SEVERITY_RANGE"
+    TIMEZONE_MISSING = "TIMEZONE_MISSING"
+    REFERENCE_NOT_FOUND = "REFERENCE_NOT_FOUND"
+    VALIDATION_FAILED = "VALIDATION_FAILED"
+    LEAK_SCAN_HIT = "LEAK_SCAN_HIT"            # given by F-08
 
 
 # Source (F-02, F-04)
@@ -68,6 +84,8 @@ class ExtractedRecord:
     """A source row with its metadata. The row is plaintext: keep it in memory only.
 
     The identity is table, key and change version. For a key, the highest version is current.
+    A deletion record has no row, `is_deleted` true and an operation other than DELETE. It says
+    that a rejected version was logically deleted, so earlier versions are no longer active.
     """
     table_name: str
     record_key: Row = field(repr=False)
@@ -78,6 +96,10 @@ class ExtractedRecord:
     execution_id: str
     config_version: str
     row: Row | None = field(repr=False)
+
+    @property
+    def is_deletion_record(self) -> bool:
+        return self.row is None and self.source_operation != "DELETE"
 
 
 @dataclass(frozen=True)
@@ -116,17 +138,40 @@ class TableState:
 
 @dataclass(frozen=True)
 class QuarantineRecord:
-    """Holds keys and metadata only: never the EHR-ID or row values."""
+    """The latest rejected version of a key. Keys and metadata only, never row values or EHR-IDs.
+
+    An open record of the patient table is also the hold on that patient.
+    """
+    source_id: str
     table: str
     key: Row = field(repr=False)
-    change_version: int | None
+    patient_id: Any = field(repr=False)            # None if the row names no usable patient
+    reason: Reason
+    change_version: int | None                     # None: full extraction
     source_operation: str | None
     is_deleted: bool | None
     first_failed_at: datetime
+    last_validated_at: datetime
     last_execution_id: str                         # the run that last tried it
+    config_version: str
+    config_sha256: str
     last_retry_at: datetime | None = None
-    retry_count: int = 0
+    retry_count: int = 0                           # with the reason TOKEN_MISSING only
+    review_due: bool = False                       # open for longer than review_after_days
     status: Literal["OPEN", "LIMIT_EXCEEDED", "RESOLVED"] = "OPEN"
+
+
+@dataclass(frozen=True)
+class ValidationAttempt:
+    """One entry in the history of a quarantined key. Entries are only ever added."""
+    source_id: str
+    table: str
+    key: Row = field(repr=False)
+    change_version: int | None
+    outcome: str                                   # a Reason, "ACCEPTED" or "DELETED"
+    validated_at: datetime
+    execution_id: str
+    config_version: str
 
 
 @dataclass(frozen=True)
@@ -140,12 +185,15 @@ class ExtractionAudit:
     checkpoint_moved: bool
     starting_version: int | None
     ending_version: int | None
-    records: int
+    records: int                                   # without deletion records
     inserts: int
     updates: int
     physical_deletes: int
     logical_deletes: int
-    quarantined: int
+    quarantined: int                               # rejected versions, without retries
+    quarantined_by_reason: Mapping[str, int]
+    released: int                                  # open records that were accepted
+    deletion_records: int
     started_at: datetime
     ended_at: datetime
 
@@ -159,8 +207,18 @@ class StateStore(Protocol):
         """Give one owner the table, or raise ExtractionError CHECKPOINT_CONFLICT."""
     def quarantine(self, table: str) -> Iterable[QuarantineRecord]:
         """Every record that is not RESOLVED."""
-    def save_quarantine(self, records: Sequence[QuarantineRecord]) -> None:
-        """Add or replace, by table and key."""
+    def save_quarantine(self, records: Sequence[QuarantineRecord],
+                        attempts: Sequence[ValidationAttempt]) -> None:
+        """Add or replace records, by table and key, and add to the history, in one step."""
+    def held_patients(self, table: str, patient_ids: Collection[Any]) -> Collection[Any]:
+        """Those with a record in the patient table's quarantine that is not RESOLVED."""
+    def replace_accepted(self, table: str, keys: Collection[Any]) -> None:
+        """Start or replace the set of accepted keys of a table that others reference."""
+    def update_accepted(self, table: str, added: Collection[Any],
+                        removed: Collection[Any]) -> None:
+        """Change the set in one step. Do nothing if no set was started: it would be partial."""
+    def accepted(self, table: str, keys: Collection[Any]) -> Collection[Any]:
+        """Those that are in the set. Raise if no set was started."""
     def record_audit(self, audit: ExtractionAudit) -> None: ...
 
 
@@ -169,6 +227,18 @@ class StateStore(Protocol):
 class PatientTokens(Protocol):
     def ready(self, execution_id: str) -> bool: ...    # this run's patients have saved tokens
     def existing(self, patient_ids: Collection[Any]) -> Collection[Any]: ...
+
+
+class IdentityRegistry(Protocol):
+    """Which patient owns each EHR-ID. Stores a keyed hash, and keeps the key to itself (F-05).
+
+    Both methods take EHR-IDs by patient ID and return only the patients that conflict:
+    EHR_DUPLICATE if another patient owns the EHR-ID, otherwise IDENTITY_CONFLICT if this
+    patient already has a different one. An owner is never changed or removed.
+    """
+    def check(self, ehr_ids: Mapping[Any, str]) -> Mapping[Any, Reason]: ...
+    def register(self, ehr_ids: Mapping[Any, str]) -> Mapping[Any, Reason]:
+        """Register those without a conflict, in the order given. Atomic, and safe to repeat."""
 
 
 class Tokeniser(Protocol):

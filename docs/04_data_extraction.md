@@ -42,6 +42,7 @@ F-04 does not redefine schema validation, token rules or dependencies.
 ### FR-01: Full extraction
 `time_zone`, `symptom_definition` and `provider` (`mode: full`) are read completely on every run,
 from one consistent snapshot. The previous output stays until the new extraction succeeds (FR-16).
+Rows that fail validation are left out and quarantined (F-05).
 
 ### FR-02: Incremental extraction
 `patient`, `patient_provider_assignment`, `wearable_device`, `device_assignment` and
@@ -212,26 +213,32 @@ recognised by its `tokenise` column, not by its name. If a record's
 patient has no token, quarantine that record with `TOKEN_MISSING`. Never drop it silently. The rest of
 the unit continues, and the checkpoint can move once the quarantine record is saved.
 
+F-05 extends this quarantine to other reasons and to full tables. It defines the full record, its
+history, and when each reason is tried again. This section covers `TOKEN_MISSING`.
+
 | Stored | Not stored |
 |---|---|
 | Source table and primary key | EHR-ID |
-| Original change version and operation | Row values, plaintext or encrypted |
+| Latest rejected change version and operation | Row values, plaintext or encrypted |
 | `isDeleted` | |
-| First failure time, retry count, last retry time, status | |
+| Reason code, first failure time, retry count, last retry time, status | |
 
 The agent cannot decrypt its own output, so a stored copy could not be used for a retry.
 
 Retry:
 1. Retry only after a patient synchronisation has succeeded since the last attempt.
-2. Read the **current** row from the source, in a snapshot. Keep the original change version and
+2. Read the **current** row from the source, in a snapshot. Keep the rejected change version and
    operation in the metadata. If the row has gone, record a DELETE.
 3. Limits are configurable. Above the limit, raise `QUARANTINE_LIMIT_EXCEEDED` and keep the record
    for investigation and controlled recovery.
 
    The table is reported as failed in that run only. Its checkpoint still moves.
 
-There is one open record for each table and key. A later change to the key keeps the original
-details if the token is still missing, and closes the record if it is not.
+There is one open record for each table and key. If a later change to the key is also rejected, the
+record moves to that version and keeps its first failure time. If it is accepted, the record is closed.
+
+If the rejected row has `isDeleted = true`, a deletion record is also committed (F-05, FR-10), so
+that an earlier version does not still appear active.
 
 A physical delete has no row and so needs no token. It is not quarantined. An empty patient
 reference names no patient, so it is passed on and the column rules (F-05) decide.
@@ -258,7 +265,8 @@ same code. It never processes the table anyway.
 
 ### FR-16: Replacing a full extraction
 Stage the whole table, validate it, then publish it in one step. Keep the previous output until
-then. If anything fails, report `FULL_EXTRACTION_FAILED` and publish nothing.
+then. If anything fails, report `FULL_EXTRACTION_FAILED` and publish nothing. A row that fails validation
+is not such a failure: the valid rows are published without it (F-05, FR-08).
 
 ## 3. Non-functional requirements
 | ID | Requirement |
@@ -270,7 +278,8 @@ then. If anything fails, report `FULL_EXTRACTION_FAILED` and publish nothing.
 | NFR-05 Audit | Record each table's extraction in each run, as below |
 
 Audit record: execution ID, table, mode, starting and ending change versions, record count, counts of
-inserts, updates, physical deletes, logical deletions and quarantined records, start and end times,
+inserts, updates, physical deletes, logical deletions, quarantined records (also by reason), released
+records and deletion records, start and end times,
 configuration version, checkpoint outcome and final status.
 
 ## 4. Configuration
@@ -368,6 +377,7 @@ From `classification.yaml`, version 3. No configured table has a composite key t
 | `CHECKPOINT_CONFLICT` | Competing or stale checkpoint update | Refuse it and recover |
 | `STATE_FAILED` | Saved state could not be read or written | Stop the table; do not start again from nothing |
 | `TOKEN_LOOKUP_FAILED` | The token service is unavailable | Stop the table |
+| `VALIDATION_ENGINE_ERROR`, `IDENTITY_CHECK_FAILED` (F-05) | Rows could not be checked | Stop the table; accept nothing from the unit |
 | `UNEXPECTED_ERROR` | Any other failure. Its text is not kept, because it could hold row values | Stop the table |
 
 Other F-02 codes keep their meaning. Retries follow F-02: 3 attempts, waiting 2 s then 4 s.
@@ -390,7 +400,7 @@ F-04 defines these as protocols in `agent/core/interfaces.py`: `Output`, `StateS
 | Contract | Must provide |
 |---|---|
 | Output | Stage a unit, validate it, commit it idempotently, publish a full table in one step, discard staged work |
-| State | Read and conditionally replace a checkpoint; save pass progress; take and release a table lock; save and read quarantine records; save audit records |
+| State | Read and conditionally replace a checkpoint; save pass progress; take and release a table lock; save and read quarantine records; save audit records. F-05 adds history, patient holds and accepted keys |
 | Tokens | Report whether patient synchronisation is complete, and whether a given `patient_id` has a token |
 
 `Tokeniser.token_for()` takes an EHR-ID, but dependent rows hold only `patient_id`. F-06 must
@@ -426,7 +436,7 @@ real one must prove the rest.
 | AC-12 | When the window closes, no unit starts and the active one ends within its limit | F-04 |
 | AC-13 | `max_parallel` is respected and dependencies are enforced | F-04 |
 | AC-14 | Of two workers on one table, only one can move the checkpoint | In contract |
-| AC-15 | A quarantined record is retried when the token exists and keeps its original change metadata | F-04; storage in contract |
+| AC-15 | A quarantined record is retried when the token exists and keeps the change metadata of its latest rejected version | F-04; storage in contract |
 | AC-16 | A failed full extraction leaves the previous output in place | F-04; publishing in contract |
 | AC-17 | Each extraction records its range, counts, status, configuration version and checkpoint outcome | F-04; storage in contract |
 
@@ -499,7 +509,8 @@ logical deletion and patient dependencies are preserved throughout.
 | `tests/fakes.py` | In-memory source, output, state and tokens |
 
 Left for F-06, F-09 and F-11: the real services, and connecting `run_extraction()` to `agent run`.
-Column rules, encryption and the leak scan must sit between extraction and any file.
+Column rules run in the pipeline before anything is staged (F-05). Encryption and the leak scan must
+sit between that and any file.
 
 ## 16. Corrections to the supplied specification
 1. `patient` is keyed by `patient_id`, not `ehr_id`. Examples were changed, which also keeps EHR-ID out
@@ -525,3 +536,5 @@ Column rules, encryption and the leak scan must sit between extraction and any f
     quarantined. The supplied text did not cover these.
 13. Section 13 of the supplied text: items 1 to 4 are settled here, except the `isDeleted` default.
     Item 5 is assigned to F-09 and F-11. The rest are open questions.
+14. Changed by F-05, with approval: a quarantine record follows the latest rejected version (FR-13), and
+    a full table is published without its rejected rows (FR-16).
