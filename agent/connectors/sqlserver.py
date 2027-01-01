@@ -10,13 +10,13 @@ from typing import Any, TypeVar
 
 import pyodbc
 
+from agent.config.hosts import is_localhost
 from agent.core.errors import ConnectorError
 from agent.core.interfaces import Change, Column, Position, Row, TableSchema, Tracking
 
 T = TypeVar("T")
 
 ENGINE = "sqlserver"
-_LOCALHOST = re.compile(r"localhost(\\[\w$]+)?(,\d+)?", re.IGNORECASE)
 _READ_ONLY_PERMISSIONS = {"CONNECT", "SELECT", "SHOWPLAN", "UNMASK"}
 
 _PERMISSIONS_SQL = """
@@ -105,7 +105,7 @@ class SqlServerSettings:
         if self.encrypt not in ("mandatory", "strict"):
             raise ConnectorError("INSECURE_CONNECTION")
         # "is not True" so that a wrongly typed setting fails closed.
-        if self.validate_certificate is not True and not _LOCALHOST.fullmatch(self.server):
+        if self.validate_certificate is not True and not is_localhost(self.server):
             raise ConnectorError("INSECURE_CONNECTION")
         if self.authentication != "windows":
             raise ValueError("only windows authentication is supported")

@@ -1,9 +1,9 @@
-"""F-04, F-05: runs every table in the window, in dependency order, up to max_parallel at once."""
+"""F-04 to F-06: runs every table in the window, in dependency order, max_parallel at once."""
 import time as clock
 from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time, timezone
 from zoneinfo import ZoneInfo
 
@@ -13,11 +13,13 @@ from agent.core.interfaces import (Connector, IdentityRegistry, Output, PatientT
                                    StateStore)
 from agent.core.pipeline import Services, TableResult, TableStatus, extract_table
 from agent.core.schema import Alert, RunContext, SchemaReadError, Status, check_schema
+from agent.core.tokens import STOP_RUN_CODES
 
 COMPLETED, INCOMPLETE = TableStatus.COMPLETED, TableStatus.INCOMPLETE
 NOT_READY, FAILED, BLOCKED = TableStatus.NOT_READY, TableStatus.FAILED, TableStatus.BLOCKED
 
-_COMMIT_CODES = {"OUTPUT_COMMIT_FAILED", "CHECKPOINT_CONFLICT", "STATE_FAILED"}
+_COMMIT_CODES = {"OUTPUT_COMMIT_FAILED", "CHECKPOINT_CONFLICT", "STATE_FAILED",
+                 "TOKEN_REGISTRY_WRITE_FAILED"}
 _SOURCE_CODES = {
     "SOURCE_SCHEMA_READ_FAILED", "CONNECTION_FAILED", "QUERY_TIMEOUT", "QUERY_FAILED",
     "AUTH_FAILED", "CERTIFICATE_FAILED", "INSECURE_CONNECTION", "WRITE_PERMISSION",
@@ -54,6 +56,34 @@ _TEXT = {
         "Check the state store. Do not delete it."),
     "TOKEN_LOOKUP_FAILED": (
         "Patient tokens could not be looked up.", "Check the token service and run again."),
+    "TOKEN_RETRY_EXHAUSTED": (
+        "The tokenisation service did not answer. Issued tokens were kept.",
+        "Check the service and run again."),
+    "TOKEN_SERVICE_UNAVAILABLE": (
+        "The tokenisation service could not be used.", "Check the service and run again."),
+    "TOKEN_AUTHENTICATION_FAILED": (
+        "The tokenisation service refused the agent's identity.",
+        "Check how the agent signs in to the service."),
+    "TOKEN_AUTHORIZATION_FAILED": (
+        "The agent may not request tokens.", "Check the agent's permissions in the service."),
+    "TOKEN_REGISTRY_WRITE_FAILED": (
+        "A token could not be saved. The request is repeated in the next run.",
+        "Check the token registry and run again."),
+    "TOKEN_INVALID_RESPONSE": (
+        "The tokenisation service gave an invalid response. The run was stopped.",
+        "Contact the service owner before running again."),
+    "TOKEN_COLLISION": (
+        "Two patients were given the same token. The run was stopped.",
+        "Ask the service owner to investigate. Do not change the registry."),
+    "TOKEN_MISMATCH": (
+        "A patient was given a second token. The first was kept and the run was stopped.",
+        "Ask the service owner to investigate. Do not change the registry."),
+    "TOKEN_REGISTRY_CONFLICT": (
+        "The token registry links a patient to another identity. The run was stopped.",
+        "Investigate the assignment. Do not change the registry."),
+    "TOKEN_PUBLICATION_BLOCKED": (
+        "Work did not start or finish, because patient tokens are not settled.",
+        "Resolve the assignment under investigation, or the failure that stopped the run."),
     "VALIDATION_ENGINE_ERROR": (
         "The rows could not be validated. None of them was accepted.",
         "Report the fault. The rows are read again in the next run."),
@@ -85,6 +115,7 @@ class RunReport:
     tables: Mapping[str, TableResult]      # every configured table
     alerts: tuple[Alert, ...]
     exit_code: int
+    token_counts: Mapping[str, float] = field(default_factory=dict)      # for monitoring
 
 
 class Window:
@@ -142,14 +173,12 @@ def run_extraction(config: Config, connect: Callable[[], AbstractContextManager[
                 break
             for future in wait(running, return_when=FIRST_COMPLETED).done:
                 results[running.pop(future)] = future.result()
-    # Nothing is running, so whatever is left waits for patient tokens.
-    for name in names:
-        results.setdefault(name, TableResult(NOT_READY, "DEPENDENCY_NOT_READY"))
     alerts = list(schema.alerts)
     alerts += [_alert(run, name, results[name], now()) for name in names
                if name not in known and results[name].code]
     alerts += [alert for name in names for alert in _notices(run, name, results[name], now())]
-    return _report(run, {name: results[name] for name in names}, alerts, now)
+    return _report(run, {name: results[name] for name in names}, alerts, now,
+                   _token_counts(services))
 
 
 def _decide(services: Services, name: str,
@@ -161,6 +190,8 @@ def _decide(services: Services, name: str,
         return TableResult(BLOCKED, "DEPENDENCY_FAILED")
     if None in parents:
         return "wait"
+    if services.stop.is_set():
+        return TableResult(NOT_READY, "TOKEN_PUBLICATION_BLOCKED")
     if NOT_READY in parents:
         return TableResult(NOT_READY, "DEPENDENCY_NOT_READY")
     if INCOMPLETE in parents:
@@ -168,10 +199,17 @@ def _decide(services: Services, name: str,
     if table.patient_key and not table.holds_patients:
         try:
             if not services.tokens.ready(services.run.execution_id):
-                return "wait"
+                return TableResult(NOT_READY, "TOKEN_PUBLICATION_BLOCKED")
         except Exception:          # an unavailable token service stops the table
             return TableResult(FAILED, "TOKEN_LOOKUP_FAILED")
     return "start"
+
+
+def _token_counts(services: Services) -> Mapping[str, float]:
+    try:
+        return dict(services.tokens.counts(services.run.execution_id))
+    except Exception:                  # monitoring must not change the result of a run
+        return {}
 
 
 def _extract(services: Services, connect: Callable[[], AbstractContextManager[Connector]],
@@ -188,7 +226,8 @@ def _extract(services: Services, connect: Callable[[], AbstractContextManager[Co
 def _alert(run: RunContext, name: str, result: TableResult, at: datetime) -> Alert:
     message, action = _TEXT.get(result.code, _OTHER)
     planned = result.status is INCOMPLETE
-    return Alert(result.code, "MEDIUM" if planned else "HIGH", message, run.execution_id,
+    severity = ("MEDIUM" if planned else "CRITICAL" if result.code in STOP_RUN_CODES else "HIGH")
+    return Alert(result.code, severity, message, run.execution_id,
                  run.config_version, action, name, connector_code=result.cause,
                  change_version=result.checkpoint_version, retry_count=result.retries,
                  recovery_status="RESUMES_NEXT_WINDOW" if planned else "ACTION_REQUIRED",
@@ -206,8 +245,8 @@ def _notices(run: RunContext, name: str, result: TableResult, at: datetime) -> l
 
 
 def _report(run: RunContext, results: Mapping[str, TableResult], alerts: list[Alert],
-            now: Callable[[], datetime]) -> RunReport:
-    return RunReport(run, results, tuple(alerts), exit_code(results.values()))
+            now: Callable[[], datetime], token_counts: Mapping[str, float] = {}) -> RunReport:
+    return RunReport(run, results, tuple(alerts), exit_code(results.values()), token_counts)
 
 
 def exit_code(results: Iterable[TableResult]) -> int:

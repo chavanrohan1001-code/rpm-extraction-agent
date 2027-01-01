@@ -263,6 +263,8 @@ A failure in one table must not automatically stop unrelated tables.
 
 Only tables directly or indirectly dependent on the failed table must be blocked.
 
+Exception: a critical token failure stops every table (F-06, FR-07).
+
 ### C-05 — Connector abstraction
 
 `agent/core` must interact with source systems only through the Connector protocol.

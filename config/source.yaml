@@ -1,3 +1,4 @@
+environment: development           # or production; has no default
 source_id: provider01
 organisation_id: ORG-A
 connector: sqlserver
@@ -22,4 +23,16 @@ extraction:
     retry_after_minutes: 30
 quarantine:
   review_after_days: 90            # open records are flagged for review, never deleted
+tokenisation:
+  implementation: stand_in         # synthetic data only; needs development and localhost
+  mapping_file: state/stand_in/token_mapping.json
+  token_pattern: '^TKN-[0-9a-f]{32}$'
+  request_timeout_seconds: 10
+  max_parallel_requests: 4
+  retry:                           # one request; token_retry above is for quarantined rows
+    max_attempts: 5
+    initial_delay_seconds: 1
+    max_delay_seconds: 30
+    backoff_multiplier: 2
+    jitter: 0.2                    # each delay varies by up to 20%
 staging_path: ./staging

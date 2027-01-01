@@ -1,6 +1,6 @@
 """F-01: load and validate source.yaml and classification.yaml (pydantic).
 
-Built so far: what F-03, F-04 and F-05 need. A rule that could not be applied is refused here,
+Built so far: what F-03 to F-06 need. A rule that could not be applied is refused here,
 so that agent/core/validate.py never has to skip one.
 """
 import hashlib
@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import time
 from graphlib import CycleError, TopologicalSorter
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, Mapping, TypeVar
 from zoneinfo import ZoneInfo
@@ -17,6 +17,7 @@ import yaml
 from pydantic import (AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StrictFloat,
                       StrictInt, ValidationError, model_validator)
 
+from agent.config.hosts import is_localhost
 from agent.core.errors import ConfigError
 from agent.core.interfaces import Reason
 
@@ -294,13 +295,36 @@ class QuarantineConfig(_Model):
     review_after_days: Positive
 
 
+Seconds = Annotated[StrictInt | StrictFloat, Field(gt=0, allow_inf_nan=False)]
+
+
+class RequestRetryConfig(_Model):
+    """For one request to the tokenisation service. TokenRetryConfig is for quarantined rows."""
+    max_attempts: Positive
+    initial_delay_seconds: Seconds
+    max_delay_seconds: Seconds
+    backoff_multiplier: Annotated[StrictInt | StrictFloat, Field(ge=1, allow_inf_nan=False)]
+    jitter: Annotated[StrictInt | StrictFloat, Field(ge=0, lt=1)]      # a share of each delay
+
+
+class TokenisationConfig(_Model):
+    implementation: Literal["stand_in", "service"]
+    mapping_file: Name | None = None   # stand_in only
+    token_pattern: Name
+    request_timeout_seconds: Seconds
+    max_parallel_requests: Positive
+    retry: RequestRetryConfig
+
+
 class SourceConfig(_Model):
+    environment: Literal["development", "production"]
     source_id: Name
     organisation_id: Name
     connector: Literal["sqlserver"]
     connection: ConnectionConfig
     extraction: ExtractionConfig
     quarantine: QuarantineConfig
+    tokenisation: TokenisationConfig
     staging_path: Name
 
 
@@ -315,8 +339,40 @@ class Config:
 def load_config(config_dir: Path) -> Config:
     """Read each file once. Later changes to the files do not affect the result."""
     source, _ = _load(config_dir / "source.yaml", SourceConfig)
+    _check_tokenisation(source)
     classification, digest = _load(config_dir / "classification.yaml", ClassificationConfig)
     return Config(source, classification, _table_order(classification.tables), digest)
+
+
+def _check_tokenisation(source: SourceConfig) -> None:
+    """Settings that are well formed but must not be used (F-06, section 5)."""
+    settings, problems = source.tokenisation, []
+    if settings.implementation == "stand_in":
+        if source.environment != "development" or not is_localhost(source.connection.server):
+            raise ConfigError("TOKEN_STANDIN_PRODUCTION_BLOCKED", [
+                "source.yaml: tokenisation.implementation: the stand-in needs the development "
+                "environment and a localhost source"])
+        if settings.mapping_file is None or not _is_private_path(settings.mapping_file):
+            problems.append("mapping_file: must be in a folder of its own under state/")
+    else:
+        problems.append("implementation: the client for the service is not built yet")
+        if settings.mapping_file is not None:
+            problems.append("mapping_file: only the stand-in has one")
+    try:
+        re.compile(settings.token_pattern, re.ASCII)
+    except re.error:
+        problems.append("token_pattern: not a regular expression")
+    if settings.retry.initial_delay_seconds > settings.retry.max_delay_seconds:
+        problems.append("retry: initial_delay_seconds is above max_delay_seconds")
+    if problems:
+        raise ConfigError("TOKEN_CONFIG_INVALID",
+                          [f"source.yaml: tokenisation.{problem}" for problem in problems])
+
+
+def _is_private_path(value: str) -> bool:
+    path = PureWindowsPath(value)      # understands both kinds of separator
+    return (not path.anchor and ".." not in path.parts and len(path.parts) > 2
+            and path.parts[0] == "state")
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):

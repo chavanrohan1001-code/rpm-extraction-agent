@@ -2,11 +2,13 @@
 import copy
 import threading
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from agent.config.loader import ClassificationConfig, Config, SourceConfig, _table_order
 from agent.core.errors import ConnectorError, ExtractionError
-from agent.core.interfaces import Change, Column, Reason, TableSchema, Tracking
+from agent.core.interfaces import (Change, Column, Reason, TableSchema, TokenResponse,
+                                   TokenStatus, Tracking)
 
 OPEN_AT = datetime(2030, 1, 1, 18, 0, tzinfo=timezone.utc)       # 23:30 in Asia/Kolkata
 CLOSED_AT = datetime(2030, 1, 1, 6, 0, tzinfo=timezone.utc)
@@ -35,9 +37,18 @@ TABLES = {
 }
 
 
+TOKENISATION = {
+    "implementation": "stand_in", "mapping_file": "state/stand_in/map.json",
+    "token_pattern": "^TKN-[0-9a-f]{32}$", "request_timeout_seconds": 10,
+    "max_parallel_requests": 4,
+    "retry": {"max_attempts": 3, "initial_delay_seconds": 1, "max_delay_seconds": 30,
+              "backoff_multiplier": 2, "jitter": 0.2}}
+
+
 def make_config(batch_rows=2, max_parallel=1, tables=TABLES, max_attempts=2,
                 retry_after_minutes=30, sha256="hash"):
     source = SourceConfig.model_validate({
+        "environment": "development", "tokenisation": TOKENISATION,
         "source_id": "s", "organisation_id": "o", "connector": "sqlserver",
         "connection": {"server": "localhost", "database": "d", "schema": "dbo", "driver": "x",
                        "authentication": "windows", "encrypt": "mandatory",
@@ -285,6 +296,8 @@ class State(Faults):
 
 
 class Tokens:
+    """Gives every patient a token, except those in `missing`. F-06 tests use TokenIssuer."""
+
     def __init__(self):
         self.missing = set()
         self.is_ready = True
@@ -299,6 +312,13 @@ class Tokens:
         if self.error:
             raise self.error
         return set(patient_ids) - self.missing
+
+    def issue(self, execution_id, ehr_ids):
+        if self.error:
+            raise self.error
+
+    def counts(self, execution_id):
+        return {}
 
 
 class Identities(Faults):
@@ -333,3 +353,104 @@ class Identities(Faults):
                 else:
                     self.owners[ehr] = patient
         return conflicts
+
+
+class Service:
+    """A tokenisation service that keeps its promises, unless `answer` is replaced."""
+
+    def __init__(self):
+        self.tokens = {}                # (organisation, EHR-ID) -> token
+        self.requests = []
+        self.failures = []              # raised by the next requests, before a token is issued
+        self.lost = []                  # raised after the token was issued
+        self.answer = lambda request, response: response
+        self.lock = threading.Lock()
+
+    def token_for(self, request):
+        with self.lock:
+            self.requests.append(request)
+            if self.failures:
+                raise self.failures.pop(0)
+            token = self.tokens.setdefault((request.organisation_id, request.ehr_id),
+                                           f"TKN-{len(self.tokens) + 1:032x}")
+            if self.lost:
+                raise self.lost.pop(0)
+        return self.answer(request, TokenResponse(token, request.correlation_id, "ISSUED", "1"))
+
+
+class Registry(Faults):
+    def __init__(self):
+        super().__init__()
+        self.assignments = {}           # reference -> assignment
+        self.patients = {}              # (source, patient) -> reference
+        self.audits = []
+        self.results = {}               # entry ID -> what the write returned
+        self.lock = threading.RLock()
+
+    def _write(self, point, audit, work):
+        with self.lock:
+            self.check(point)
+            if audit.entry_id not in self.results:
+                self.results[audit.entry_id] = work()
+                self.audits.append(audit)
+            self.check("after " + point)
+            return self.results[audit.entry_id]
+
+    def _conflict(self, reference, code):
+        self.assignments[reference] = replace(self.assignments[reference],
+                                              status=TokenStatus.UNDER_INVESTIGATION)
+        return code
+
+    def find(self, organisation_id, lookup_keys):
+        self.check("find")
+        with self.lock:
+            return {a.lookup_key: a for a in self.assignments.values()
+                    if a.organisation_id == organisation_id and a.lookup_key in lookup_keys}
+
+    def links(self, source_id, patient_ids):
+        with self.lock:
+            return {p: self.assignments[self.patients[source_id, p]] for p in patient_ids
+                    if (source_id, p) in self.patients}
+
+    def prepare(self, new):
+        self.check("prepare")
+        with self.lock:
+            for key, (assignment, audit) in new.items():
+                if not self.find(assignment.organisation_id, {key}):
+                    self.assignments[assignment.reference] = assignment
+                    self.audits.append(audit)
+            return {key: self.find(a.organisation_id, {key})[key] for key, (a, _) in new.items()}
+
+    def activate(self, reference, token, service_version, source_id, patient_id, audit):
+        def work():
+            current = self.assignments[reference]
+            if current.status is TokenStatus.UNDER_INVESTIGATION:
+                return "TOKEN_PUBLICATION_BLOCKED"
+            if current.token not in (None, token):
+                return self._conflict(reference, "TOKEN_MISMATCH")
+            if any(a.token == token for r, a in self.assignments.items() if r != reference):
+                return self._conflict(reference, "TOKEN_COLLISION")
+            if self.patients.setdefault((source_id, patient_id), reference) != reference:
+                return self._conflict(reference, "TOKEN_REGISTRY_CONFLICT")
+            self.assignments[reference] = replace(
+                current, status=TokenStatus.ACTIVE, token=token, service_version=service_version)
+        return self._write("activate", audit, work)
+
+    def link(self, reference, source_id, patient_id, audit):
+        def work():
+            if self.patients.setdefault((source_id, patient_id), reference) != reference:
+                return self._conflict(reference, "TOKEN_REGISTRY_CONFLICT")
+        return self._write("link", audit, work)
+
+    def investigate(self, reference, audit):
+        self._write("investigate", audit, lambda: self._conflict(reference, None))
+
+    def status_counts(self, organisation_id):
+        self.check("status")
+        with self.lock:
+            found = [a.status for a in self.assignments.values()
+                     if a.organisation_id == organisation_id]
+        return {status: found.count(status) for status in TokenStatus}
+
+    def record(self, audit):
+        self._write("record", audit, lambda: None)

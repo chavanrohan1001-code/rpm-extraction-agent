@@ -177,6 +177,7 @@ starts again from the beginning.
 ### FR-10: Commit and recovery
 The order is always: read, stage, validate, commit the output, save progress or the checkpoint.
 
+- In the patient table, tokens are issued after validation and before staging (F-06, FR-03).
 - Before a commit, call F-03's `recheck_schema()`. Commit only if the table is still `PASSED`.
 - A crash after the commit but before the state is saved causes the unit to be replayed. Output
   writes must therefore be idempotent.
@@ -243,8 +244,8 @@ that an earlier version does not still appear active.
 A physical delete has no row and so needs no token. It is not quarantined. An empty patient
 reference names no patient, so it is passed on and the column rules (F-05) decide.
 
-Plaintext `patient_id` may be kept in the state store, as a page position or quarantine key. It must
-not appear in logs, alerts or metrics.
+Plaintext `patient_id` may be kept in the state store, as a page position or quarantine key, and in the
+token registry (F-06). It must not appear in logs, alerts or metrics.
 
 ### FR-14: Expired position
 If a checkpoint is older than the oldest valid version:
@@ -272,7 +273,7 @@ is not such a failure: the valid rows are published without it (F-05, FR-08).
 | ID | Requirement |
 |---|---|
 | NFR-01 Integrity | No change in a valid range is silently skipped. Checkpoints describe committed work only. Row values match the unit's snapshot. Retries are safe |
-| NFR-02 Reliability | Interrupted work resumes. A failed unit does not damage committed data. Independent tables continue; dependents are blocked |
+| NFR-02 Reliability | Interrupted work resumes. A failed unit does not damage committed data. Independent tables continue; dependents are blocked. A critical token failure stops every table (F-06, FR-07) |
 | NFR-03 Performance | Key-based paging, configurable limits, and units of at most 15 minutes |
 | NFR-04 Privacy | No EHR-ID, other PII or row values in metadata, state, quarantine, logs or alerts. Quarantine has the same access control and retention as the source data |
 | NFR-05 Audit | Record each table's extraction in each run, as below |
@@ -401,10 +402,10 @@ F-04 defines these as protocols in `agent/core/interfaces.py`: `Output`, `StateS
 |---|---|
 | Output | Stage a unit, validate it, commit it idempotently, publish a full table in one step, discard staged work |
 | State | Read and conditionally replace a checkpoint; save pass progress; take and release a table lock; save and read quarantine records; save audit records. F-05 adds history, patient holds and accepted keys |
-| Tokens | Report whether patient synchronisation is complete, and whether a given `patient_id` has a token |
+| Tokens | Report whether patient synchronisation is complete, and whether a given `patient_id` has a token. F-06 adds issuing tokens, reading them and counts |
 
 `Tokeniser.token_for()` takes an EHR-ID, but dependent rows hold only `patient_id`. F-06 must
-therefore provide a lookup by `patient_id`.
+therefore provide a lookup by `patient_id`. It does, through the patient link in its registry.
 
 ## 8. Dependencies on other features
 | Feature | Needed from it |
@@ -477,7 +478,7 @@ assigned to a feature.
 | Logical deletion | `isDeleted` on all eight tables, required before the build |
 | Physical deletion | Passed on as DELETE, separately from logical deletion |
 | Window | 22:00 to 04:00, `Asia/Kolkata` |
-| Plaintext `patient_id` | In the state store only |
+| Plaintext `patient_id` | In the state store and the token registry (F-06) only |
 | Missing token | Quarantine keys and metadata only; re-read the row on retry |
 | Expired position | Stop; an approved resynchronisation is required |
 | Limits | Configurable `batch_rows` and `max_parallel`; 15 minutes per unit |

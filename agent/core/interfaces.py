@@ -224,13 +224,121 @@ class StateStore(Protocol):
 
 # Tokens and keys (F-06, F-07)
 
+class TokenStatus(StrEnum):
+    PENDING = "PENDING"                        # prepared; no valid token has been saved
+    ACTIVE = "ACTIVE"                          # the only status whose token may be used
+    UNDER_INVESTIGATION = "UNDER_INVESTIGATION"
+
+
+@dataclass(frozen=True)
+class IdentityKey:
+    """The keyed hashes of one organisation's EHR-ID, for one version of the secret."""
+    version: str
+    lookup: str = field(repr=False)            # finds the assignment; never sent to the service
+    idempotency: str = field(repr=False)       # sent with every request for the identity
+
+
+@dataclass(frozen=True)
+class Assignment:
+    """What the token registry holds for one identity. Never the EHR-ID."""
+    reference: str                             # random; the only part that audit entries name
+    organisation_id: str
+    lookup_key: str = field(repr=False)
+    key_version: str
+    status: TokenStatus = TokenStatus.PENDING
+    token: str | None = field(default=None, repr=False)
+    service_version: str | None = None
+
+
+@dataclass(frozen=True)
+class TokenAudit:
+    """One entry in the history of tokens. Holds no EHR-ID, token, hash or patient_id."""
+    entry_id: str                              # so that a repeated write adds nothing
+    event: str
+    at: datetime
+    execution_id: str
+    reference: str | None = None
+    correlation_id: str | None = None
+    key_version: str | None = None
+    service_version: str | None = None
+    result_code: str | None = None
+
+
+@dataclass(frozen=True)
+class TokenRequest:
+    organisation_id: str
+    ehr_id: str = field(repr=False)
+    idempotency_key: str = field(repr=False)   # the same in every attempt and every run
+    correlation_id: str                        # new for each attempt
+
+
+@dataclass(frozen=True)
+class TokenResponse:
+    """Not trusted until it is checked, so none of it is in the repr."""
+    token: str = field(repr=False)
+    correlation_id: str = field(repr=False)
+    status: str = field(repr=False)            # "ISSUED"
+    service_version: str = field(repr=False)
+
+
 class PatientTokens(Protocol):
-    def ready(self, execution_id: str) -> bool: ...    # this run's patients have saved tokens
-    def existing(self, patient_ids: Collection[Any]) -> Collection[Any]: ...
+    def ready(self, execution_id: str) -> bool:
+        """Whether dependent tables may start. Ask once the patient table has completed."""
+    def existing(self, patient_ids: Collection[Any]) -> Collection[Any]:
+        """Those that have an ACTIVE token."""
+    def issue(self, execution_id: str, ehr_ids: Mapping[Any, str]) -> None:
+        """Return only when every patient has an ACTIVE token, or raise ExtractionError.
+
+        Takes the EHR-IDs of accepted patients only, by patient ID. Makes its own attempts.
+        """
+    def tokens_for(self, patient_ids: Collection[Any]) -> Mapping[Any, str]:
+        """The ACTIVE tokens, by patient ID. Patients without one are left out."""
+    def counts(self, execution_id: str) -> Mapping[str, float]:
+        """For monitoring only."""
+
+
+class IdentityKeys(Protocol):
+    """Calculates the hashes and keeps the secret to itself."""
+    def keys(self, organisation_id: str, ehr_id: str) -> Sequence[IdentityKey]:
+        """One for each version of the secret that is still in use, newest first."""
+
+
+class TokenRegistry(Protocol):
+    """Stores tokens that the service issued, and never creates or changes one (F-06, section 3).
+
+    Every write is one atomic step with its audit entry. Repeating it with the same entry ID
+    changes nothing and gives the same result. A write that finds a conflict marks the assignment
+    UNDER_INVESTIGATION in that step, and returns its code.
+    """
+    def find(self, organisation_id: str,
+             lookup_keys: Collection[str]) -> Mapping[str, Assignment]: ...
+    def links(self, source_id: str, patient_ids: Collection[Any]) -> Mapping[Any, Assignment]: ...
+    def prepare(self, new: Mapping[str, tuple[Assignment, TokenAudit]]) -> Mapping[str, Assignment]:
+        """Add PENDING assignments by lookup key. An identity that has one keeps it.
+
+        Returns what the registry now holds for each.
+        """
+    def activate(self, reference: str, token: str, service_version: str, source_id: str,
+                 patient_id: Any, audit: TokenAudit) -> str | None:
+        """Save the token and the patient link. Succeeds if the identity already has this token.
+
+        TOKEN_MISMATCH if the identity has another token, TOKEN_COLLISION if another identity has
+        this one, TOKEN_REGISTRY_CONFLICT if the patient is linked to another identity, and
+        TOKEN_PUBLICATION_BLOCKED if the assignment is already under investigation.
+        """
+    def link(self, reference: str, source_id: str, patient_id: Any,
+             audit: TokenAudit) -> str | None:
+        """Link a patient of another source to an ACTIVE assignment. Conflicts as above."""
+    def investigate(self, reference: str, audit: TokenAudit) -> None: ...
+    def status_counts(self, organisation_id: str) -> Mapping[TokenStatus, int]: ...
+    def record(self, audit: TokenAudit) -> None: ...
 
 
 class IdentityRegistry(Protocol):
     """Which patient owns each EHR-ID. Stores a keyed hash, and keeps the key to itself (F-05).
+
+    One registry serves one source, so that a patient may be in two sources of an organisation.
+    The hash is IdentityKey.lookup, which includes the organisation (F-06).
 
     Both methods take EHR-IDs by patient ID and return only the patients that conflict:
     EHR_DUPLICATE if another patient owns the EHR-ID, otherwise IDENTITY_CONFLICT if this
@@ -242,7 +350,12 @@ class IdentityRegistry(Protocol):
 
 
 class Tokeniser(Protocol):
-    def token_for(self, organisation_id: str, ehr_id: str) -> str: ...
+    def token_for(self, request: TokenRequest) -> TokenResponse:
+        """Ask the service, which alone issues tokens. Called from several threads at once.
+
+        Raise ExtractionError with a TOKEN_ code, `retryable` if the failure can pass. Never
+        keep the service's own text, because it can quote the request.
+        """
 
 
 class KeyWrapper(Protocol):        # deliberately has no unwrap

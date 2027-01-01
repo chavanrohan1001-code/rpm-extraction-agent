@@ -317,3 +317,57 @@ def test_loaded_configuration_does_not_change(load):
         first.classification.tables["b"] = None
     with pytest.raises(ValueError):
         first.classification.tables["a"].columns["id"].type = "long"
+
+
+def source_error(load, change):
+    source = yaml.safe_load((REAL / "source.yaml").read_text(encoding="utf-8"))
+    change(source, source["tokenisation"])
+    (load.dir / "source.yaml").write_text(yaml.safe_dump(source), encoding="utf-8")
+    return error_from(load, {"a": table()})
+
+
+@pytest.mark.parametrize("name", ["environment", "tokenisation"])
+def test_f06_fr12_tokenisation_settings_have_no_default(load, name):
+    error = source_error(load, lambda source, _: source.pop(name))
+    assert (error.code, error.problems) == ("CONFIG_INVALID", (f"source.yaml: {name}: missing",))
+
+
+@pytest.mark.parametrize("path, value", [
+    ("environment", "Development"), ("environment", "test"), ("tokenisation.extra", 1),
+    ("tokenisation.implementation", "none"), ("tokenisation.request_timeout_seconds", 0),
+    ("tokenisation.request_timeout_seconds", float("inf")),
+    ("tokenisation.max_parallel_requests", 0), ("tokenisation.retry.max_attempts", 0),
+    ("tokenisation.retry.jitter", 1), ("tokenisation.retry.backoff_multiplier", 0.5),
+])
+def test_f06_badly_formed_setting_is_refused(load, path, value):
+    def change(source, _):
+        *parents, name = path.split(".")
+        for parent in parents:
+            source = source[parent]
+        source[name] = value
+    assert source_error(load, change).code == "CONFIG_INVALID"
+
+
+@pytest.mark.parametrize("changes", [
+    {"mapping_file": None}, {"mapping_file": "state/map.json"}, {"mapping_file": "other/a/b"},
+    {"mapping_file": "state/../a/b"}, {"mapping_file": "/state/a/b"},
+    {"mapping_file": r"C:\state\a\b"}, {"mapping_file": r"state\..\..\b"},
+    {"token_pattern": "("}, {"implementation": "service"},
+    {"implementation": "service", "mapping_file": None},
+])
+def test_f06_unusable_setting_is_refused(load, changes):
+    error = source_error(load, lambda _, settings: settings.update(changes))
+    assert error.code == "TOKEN_CONFIG_INVALID"
+
+
+def test_f06_first_delay_above_the_longest_is_refused(load):
+    error = source_error(load, lambda _, settings: settings["retry"].update(
+        initial_delay_seconds=31))
+    assert error.code == "TOKEN_CONFIG_INVALID"
+
+
+@pytest.mark.parametrize("server", ["db.example", "localhost.example", "127.0.0.1",
+                                    "localhost\n"])
+def test_f06_ac21_stand_in_needs_a_localhost_source(load, server):
+    error = source_error(load, lambda source, _: source["connection"].update(server=server))
+    assert error.code == "TOKEN_STANDIN_PRODUCTION_BLOCKED"
