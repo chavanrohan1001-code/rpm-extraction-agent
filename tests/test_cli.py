@@ -1,11 +1,12 @@
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from agent import cli
 from agent.config.loader import load_config
-from agent.core.errors import ConnectorError
+from agent.core.errors import ConfigError, ConnectorError
 from agent.core.interfaces import Column, TableSchema
 
 CONFIG = Path(__file__).parents[1] / "config"
@@ -62,14 +63,29 @@ def test_invalid_config_exits_3(agent, tmp_path, command):
     assert (code, output["error_code"]) == (3, "CONFIG_INVALID")
 
 
-def test_insecure_connection_exits_3(agent, tmp_path):
+def test_insecure_connection_is_refused():
+    # Called directly: load_config() refuses this server first, because of the stand-in.
+    config = load_config(CONFIG)
+    connection = config.source.connection.model_copy(update={"server": "db.example"})
+    source = config.source.model_copy(update={"connection": connection})
+    with pytest.raises(ConfigError) as caught:
+        cli._settings(replace(config, source=source))
+    assert caught.value.problems == ("source.yaml: connection: INSECURE_CONNECTION",)
+
+
+@pytest.mark.parametrize("command", ["validate-config", "check-schema"])
+@pytest.mark.parametrize("old, new", [
+    ("environment: development", "environment: production"),
+    (r"localhost\SQLEXPRESS", "db.example"),
+])
+def test_f06_ac20_stand_in_outside_development_exits_3(agent, source, tmp_path, command, old, new):
     for name in ("source.yaml", "classification.yaml"):
         text = (CONFIG / name).read_text(encoding="utf-8")
-        (tmp_path / name).write_text(text.replace(r"localhost\SQLEXPRESS", "db.example"),
-                                     encoding="utf-8")
-    code, output = agent("validate-config", tmp_path)
-    assert code == 3
-    assert output["problems"] == ["source.yaml: connection: INSECURE_CONNECTION"]
+        (tmp_path / name).write_text(text.replace(old, new), encoding="utf-8")
+    source.describe_schema = None          # reading the source would fail the test
+    code, output = agent(command, tmp_path)
+    assert (code, output["error_code"]) == (3, "TOKEN_STANDIN_PRODUCTION_BLOCKED")
+    assert "db.example" not in str(output)
 
 
 def test_check_schema_passes_with_a_warning(agent, source):

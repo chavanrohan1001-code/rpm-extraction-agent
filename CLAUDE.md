@@ -11,8 +11,8 @@ Build one feature (F-01 to F-13) at a time. Each is specified in `docs/NN_name.m
 the feature number (`docs/02_source_connector.md` is F-02), with its decisions and error codes.
 `docs/spec.md` is the index: feature status, shared decisions and work left for later features.
 F-01 and F-13 have no file of their own: they are partly specified in sections 11 and 12 of
-`docs/03_schema_check_setup.md` and sections 4 and 10 of `docs/04_data_extraction.md`, and
-section 3 of `docs/05_data_validation_quarantine.md`.
+`docs/03_schema_check_setup.md` and sections 4 and 10 of `docs/04_data_extraction.md`,
+section 3 of `docs/05_data_validation_quarantine.md` and section 5 of `docs/06_tokenisation.md`.
 If a feature has no document, stop and ask for one. Do not infer requirements from the stubs.
 `docs/feature-briefs.md` is empty and specifies nothing.
 
@@ -58,9 +58,9 @@ Search for the feature number to find where its code goes.
 
 - `agent/core/schedule.py` runs all tables: window, dependencies, concurrency, alerts and exit code.
   `agent/core/pipeline.py` extracts one table in units. Both see only the protocols in
-  `core/interfaces.py`. `Output`, `StateStore`, `PatientTokens` and `IdentityRegistry` exist only
-  as fakes in `tests/fakes.py` until F-09, F-11, F-06 and F-07, so nothing calls `run_extraction()` yet.
-  `agent/cli.py` is the only place concrete classes are wired together.
+  `core/interfaces.py`. `Output`, `StateStore`, `TokenRegistry` and `IdentityRegistry` exist only
+  as fakes in `tests/fakes.py` until F-09, F-11, OD-06 and F-07, so only the tests call
+  `run_extraction()`. `agent/cli.py` is the only place concrete classes are wired together.
 - `config/source.yaml` describes the connection and extraction settings.
   `config/classification.yaml` drives behaviour per table: `mode` (`full` or
   `change_tracking`), `key`, `depends_on`, and a `type`, `nullable`, `class`, `action`
@@ -68,6 +68,18 @@ Search for the feature number to find where its code goes.
   blocks the tables that depend on it (`agent/core/schema.py`). Any edit to
   `classification.yaml`, even a comment, changes the SHA-256 that identifies a run. It is the
   approved schema contract, so change it only through a pull request.
+- Tables get their role from column actions, never their name: the patient table is the one with a
+  `tokenise` column (`holds_patients`), and any other table with a `patient_key` column depends on
+  patient tokens. Use these properties of the loaded config (`agent/config/loader.py`).
+- `agent/core/tokens.py` (`TokenIssuer`) gives each patient unit its tokens after validation and before
+  staging, and the unit is committed only if every accepted patient has one. It makes its own
+  retries, so its errors must not be `retryable`. Never create a token for a rejected patient version.
+- Dependent rows hold only `patient_id`, so tokens are looked up by `patient_id` through the registry's
+  patient links. A dependent row whose patient has no token is quarantined as `TOKEN_MISSING`.
+- A code in `STOP_RUN_CODES` stops every table, also independent ones. Ask `_may_start()` before any new
+  kind of unit. `TokenRegistry` marks a conflict in the same step that finds it, and never changes a token.
+- The stand-in tokeniser needs `environment: development` and a localhost source (`agent/config/loader.py`).
+  Until the production client exists, every other source is refused with exit 3.
 - Planned: classification splits each row into identity, clinical and token inputs. Clinical
   output is leak-scanned before it is finalised, and the manifest is written last.
 - `Position` is opaque: only the connector reads inside it. Other code stores it and passes it back.
@@ -77,7 +89,9 @@ Search for the feature number to find where its code goes.
   loading must be by key and change version.
 - A unit is committed, then its quarantine is saved, then its progress. Keep that order.
 - A `full` table is one unit in one snapshot. Its valid rows are published together or not at
-  all, and rejected rows are quarantined. It has no checkpoint, change versions or retry.
+  all, and rejected rows are quarantined. It has no checkpoint or change
+  versions. Its quarantined rows are not retried separately, because every run reads the whole
+  table again.
 - `_validate` in `pipeline.py` checks every row before staging: types, then YAML rules
   (`core/validate.py`), then lookups for holds, tokens, references and EHR-IDs. `reason_order` in the
   YAML picks the one `Reason` a record gets. EHR-IDs are registered last. Encryption and the leak

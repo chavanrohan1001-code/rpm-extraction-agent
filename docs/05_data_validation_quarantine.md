@@ -130,7 +130,7 @@ further safeguard. The agent cannot create or check it.
 For each patient row that has passed the earlier checks:
 
 1. Normalise the EHR-ID (section 12, question 2). The source value is not changed.
-2. Calculate `HMAC-SHA256(key, normalised EHR-ID)`.
+2. Calculate the lookup key of the organisation and the normalised EHR-ID (F-06, FR-08).
 3. Look up the result and the patient in the registry.
 4. Decide:
 
@@ -142,6 +142,8 @@ For each patient row that has passed the earlier checks:
 | Another EHR-ID for this patient, and the new one is unused | Reject with `IDENTITY_CONFLICT` |
 
 - The registry stores the HMAC and the `patient_id`, never the EHR-ID.
+- It is separate for each source. One patient may be in two sources of an organisation, and then has
+  one token (F-06).
 - Registration is atomic. If two patients present the same EHR-ID at once, one succeeds and
   the other gets `EHR_DUPLICATE`.
 - Register only after every other check on the row has passed, and before the unit is committed. If the

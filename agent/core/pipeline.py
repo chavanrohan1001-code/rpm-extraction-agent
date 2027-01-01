@@ -1,7 +1,7 @@
-"""F-04, F-05: extracts and validates one table through interfaces only.
+"""F-04, F-05, F-06: extracts and validates one table through interfaces only.
 
-A unit is read in one snapshot, and its rows are checked. What passes is staged and
-committed, then what was rejected is saved, then progress. A crash at any
+A unit is read in one snapshot, and its rows are checked. Accepted patients get tokens. What
+passes is staged and committed, then what was rejected is saved, then progress. A crash at any
 point leaves the unit to be repeated, never skipped.
 """
 import uuid
@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
+from threading import Event
 from typing import Any, TypeVar
 
 from agent.config.loader import Config
@@ -20,6 +21,7 @@ from agent.core.interfaces import (Change, Connector, ExtractedRecord, Extractio
                                    QuarantineRecord, Reason, Row, StateStore, TableState,
                                    Tracking, Unit, ValidationAttempt)
 from agent.core.schema import RunContext, SchemaReport, Status, recheck_schema
+from agent.core.tokens import STOP_RUN_CODES
 from agent.core.validate import broken_rules, first, has_type, unusable
 
 T = TypeVar("T")
@@ -50,6 +52,7 @@ class Services:
     window_open: Callable[[], bool]
     now: Callable[[], datetime]            # with a time zone
     sleep: Callable[[float], None]
+    stop: Event = field(default_factory=Event)     # set when no table may start new work
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,8 @@ def extract_table(services: Services, connector: Connector, table: str) -> Table
             status, code = TableStatus.FAILED, "QUARANTINE_LIMIT_EXCEEDED"
     except (ExtractionError, ConnectorError) as error:
         status, code, cause = TableStatus.FAILED, error.code, getattr(error, "cause", None)
+        if code in STOP_RUN_CODES:
+            services.stop.set()
     except Exception:              # its text could hold row values, so it is not kept
         status, code = TableStatus.FAILED, "UNEXPECTED_ERROR"
     audit = work.audit(status, code, started_at)
@@ -133,12 +138,18 @@ class _TableWork:
             self._flag_for_review()
         return finished
 
+    def _may_start(self) -> bool:
+        """Ask before every unit. False if the window has closed."""
+        if self._services.stop.is_set():
+            raise ExtractionError("TOKEN_PUBLICATION_BLOCKED", self._table)
+        return self._services.window_open()
+
     def _tracked(self) -> bool:
         state = self._state(lambda: self._services.state.load(self._table))
         if state is not None and state.checkpoint is not None:
             self.checkpoint_version = self._connector.version_of(state.checkpoint)
         if state is None:
-            if not self._services.window_open():
+            if not self._may_start():
                 return False
             if self._is_referenced:
                 self._state(lambda: self._services.state.replace_accepted(self._table, ()))
@@ -167,7 +178,7 @@ class _TableWork:
     # Full tables
 
     def _full(self) -> bool:
-        if not self._services.window_open():
+        if not self._may_start():
             return False
         failure = None
         try:
@@ -227,7 +238,7 @@ class _TableWork:
         if self.starting_version is None:
             self.starting_version = self._connector.version_of(work.start)
         while True:
-            if not self._services.window_open():
+            if not self._may_start():
                 return None
             work, records, rejected, last = self._attempt(lambda: self._change_unit(work))
             self.rejected.update(reason.value for _, reason in rejected)
@@ -259,6 +270,7 @@ class _TableWork:
         keys = [record.record_key for record in found]
         self._check_page(keys, work.after_key)
         records, rejected = self._validate(found)
+        self._issue_tokens(records)
         # Without its row, so that an earlier version is no longer active and no value gets out.
         self._write(records + [replace(record, row=None) for record, _ in rejected
                                if record.is_deleted is True])
@@ -348,6 +360,15 @@ class _TableWork:
         return [(n, conflicts[row[patient]]) for n, row in rows.items()
                 if row[patient] in conflicts]
 
+    def _issue_tokens(self, records: Sequence[ExtractedRecord]) -> None:
+        """Nothing in a unit is staged until every accepted patient in it has a token."""
+        ehr, patient = self._config.ehr_column, self._config.patient_key
+        rows = [record.row for record in records if record.row is not None]
+        if ehr is None or not rows:
+            return
+        self._check("TOKEN_LOOKUP_FAILED", lambda: self._services.tokens.issue(
+            self._services.run.execution_id, {row[patient]: row[ehr] for row in rows}))
+
     # Quarantine
 
     def _settle(self, passed: Iterable[Passed], rejected: Sequence[Rejected],
@@ -436,7 +457,7 @@ class _TableWork:
     def _retry_quarantined(self) -> bool:
         due = self._due()
         for start in range(0, len(due), self._limit):
-            if not self._services.window_open():
+            if not self._may_start():
                 return False
             batch = due[start:start + self._limit]
             records, passed, rejected = self._attempt(lambda: self._retry_unit(batch))
@@ -474,6 +495,7 @@ class _TableWork:
                               record.change_version, record.key, row)
                  for record, row in zip(batch, rows)]
         records, rejected = self._validate(found)
+        self._issue_tokens(records)
         passed = self._passed(records)
         if self._config.holds_patients:        # the change pass delivers the delete itself
             records = [record for record in records if record.row is not None]
